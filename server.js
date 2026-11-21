@@ -218,41 +218,7 @@ async function refreshAndBroadcast(eventName, extraData) {
   if (eventName && extraData) {
     broadcast(eventName, extraData);
   }
-  checkPcQueueExpiry(state);
   return state;
-}
-
-// ===================== PC 대기 자동 만료 =====================
-// 대기 1순위에게 빈 PC가 생기면 5분을 주고, 그 안에 "사용하기"로 선점하지 않으면 자동으로 대기 취소
-const PC_QUEUE_CLAIM_MS = 5 * 60 * 1000;
-let pcQueueTimer = null;
-let pcQueueTimerFor = null;
-function pcHasFreeSeat(state) {
-  for (let i = 1; i <= 6; i++) {
-    const k = 'PC' + i;
-    const insp = (state.facilityStatus['pc' + i] || {}).inspection;
-    if (state.pcStatus[k] && state.pcStatus[k].free && !insp) return true;
-  }
-  return false;
-}
-function checkPcQueueExpiry(state) {
-  const front = (state.pcQueue || [])[0];
-  const hasFree = pcHasFreeSeat(state);
-  if (!front || !hasFree) {
-    if (pcQueueTimer) { clearTimeout(pcQueueTimer); pcQueueTimer = null; pcQueueTimerFor = null; }
-    return;
-  }
-  if (pcQueueTimerFor === front.id) return; // 이미 이 사람 기준으로 타이머가 돌고 있음 — 리셋하지 않음
-  if (pcQueueTimer) clearTimeout(pcQueueTimer);
-  pcQueueTimerFor = front.id;
-  console.log(`[대기 만료 타이머] ${front.name} (id:${front.id}) — ${PC_QUEUE_CLAIM_MS / 60000}분 내 미응답 시 자동 취소`);
-  pcQueueTimer = setTimeout(async () => {
-    pcQueueTimer = null; pcQueueTimerFor = null;
-    const { data: removed } = await supabase.from('pc_queue').delete().eq('id', front.id).select();
-    if (removed && removed.length) {
-      await refreshAndBroadcast('notify', { type: 'queue_expired', message: `⏰ ${front.name}님 대기가 시간 초과로 자동 취소되었습니다` });
-    }
-  }, PC_QUEUE_CLAIM_MS);
 }
 
 // ===================== API: 상태 (실시간/오늘) =====================
@@ -739,6 +705,5 @@ app.listen(PORT, '0.0.0.0', async () => {
   console.log('  [v3.2] /api/records?date= 엔드포인트 추가 (전체 날짜 조회)');
   console.log('========================================');
   await restoreTimers();
-  checkPcQueueExpiry(await getState(true));
   console.log('  [DB] Supabase 연결 완료');
 });
