@@ -958,7 +958,7 @@ async function useQueuePC(){
   if(!freePC){toast('현재 빈 PC가 없습니다');return;}
   if(!confirm(freePC+'번 PC를 사용하시겠습니까?'))return;
   const r=await api('/api/pc/queue-assign',{pcKey:freePC});
-  if(r.ok){toast('✅ '+freePC+' 이용 시작!');renderPCModal();}
+  if(r.ok){toast('✅ '+(r.name?r.name+'님 ':'')+freePC+' 이용 시작!');renderPCModal();}
   else toast('배정 실패: '+(r.error||'다시 시도해 주세요'));
 }
 async function submitPCUse(){

@@ -763,7 +763,7 @@ function updateTimers(){
 }
 async function quickStartPC(k){const name=prompt(`${k} 이용자:`);if(!name)return;const phone=prompt('연락처:')||'-';const r=await api('/api/pc/start',{name,phone,pcKey:k});if(r.ok)toast(`✅ ${k} 시작: ${name}`);else toast('시작 실패: '+(r.error||'오류'));}
 async function quickEndPC(k){if(!confirm(`${k} 종료?`))return;await api('/api/pc/end',{pcKey:k});toast(`${k} 종료`);}
-async function assignQueue(k){if(!confirm(`대기 1순위 → ${k} 배정?`))return;const r=await api('/api/pc/queue-assign',{pcKey:k});if(r.ok)toast('배정 완료');else toast('배정 실패: '+(r.error||'오류'));}
+async function assignQueue(k){if(!confirm(`대기 1순위 → ${k} 배정?`))return;const r=await api('/api/pc/queue-assign',{pcKey:k});if(r.ok)toast('배정 완료'+(r.name?' — '+r.name:''));else toast('배정 실패: '+(r.error||'오류'));}
 async function wakeupPC(k){
   if(!confirm(`${k} PC를 켜시겠습니까?\n(에이전트가 실행 중이어야 합니다)`))return;
   const r=await api('/api/pc/wakeup',{pcKey:k});

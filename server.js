@@ -425,33 +425,47 @@ app.post('/api/pc/queue-cancel', async (req, res) => {
 app.post('/api/pc/queue-assign', async (req, res) => {
   const { pcKey } = req.body;
   if (!pcKey) return res.status(400).json({ error: 'pcKey 필요' });
+  const { data: queue } = await supabase.from('pc_queue').select('*').order('id');
+  if (!queue?.length) return res.status(400).json({ error: '대기자 없음' });
+
+  // 대기는 자동으로 취소하지 않는다. 지금 배정할 수 없는 대기자(다른 시설 이용 중 / 오늘 PC 횟수 소진)는
+  // 대기열에 그대로 두고 건너뛰며, 배정 가능한 첫 번째 대기자에게 배정한다.
+  const skipped = [];
+  const t = nowStr(); const endMs = Date.now() + 60 * 60 * 1000;
+  const endTimeStr = new Date(endMs).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', timeZone: KR_TZ, hour12: false });
   let next = null;
-  for (let i = 0; i < 50 && !next; i++) {
-    const { data: queue } = await supabase.from('pc_queue').select('*').order('id').limit(1);
-    if (!queue?.length) return res.status(400).json({ error: '대기자 없음' });
-    const candidate = queue[0];
-    // 이미 다른 시설 이용 중이거나 오늘 PC 이용 횟수를 다 쓴 대기자는 건너뛰고(취소) 다음 사람 확인
-    const blocked = (await hasActiveUsage(candidate.phone)) || (await pcUsesToday(candidate.phone)) >= PC_DAILY_LIMIT;
+  for (const candidate of queue) {
+    if ((await hasActiveUsage(candidate.phone)) || (await pcUsesToday(candidate.phone)) >= PC_DAILY_LIMIT) {
+      skipped.push(candidate.name);
+      continue;
+    }
+    // PC를 먼저 free===true 조건으로 선점하고, 그다음 대기열에서 뺀다.
+    // (PC 선점에 실패해도 대기자가 대기열에서 사라지지 않도록)
+    const { data: claimed, error: claimErr } = await supabase.from('pc_status')
+      .update({ free: false, user_name: candidate.name, phone: candidate.phone, start_time: t, end_time: endTimeStr, end_ms: endMs })
+      .eq('pc_key', pcKey).eq('free', true).select();
+    if (claimErr) return res.status(500).json({ error: claimErr.message });
+    if (!claimed || claimed.length === 0) return res.status(409).json({ error: '이미 사용 중인 PC입니다' });
     const { data: removed } = await supabase.from('pc_queue').delete().eq('id', candidate.id).select();
-    if (!removed || removed.length === 0) continue; // 다른 요청이 먼저 가져감
-    if (blocked) {
-      await refreshAndBroadcast('notify', { type: 'queue_expired', message: `⚠️ ${candidate.name}님은 이용 제한으로 대기가 취소되었습니다` });
+    if (!removed || removed.length === 0) {
+      // 다른 요청이 이 대기자를 먼저 배정함 — PC 선점을 되돌리고 다음 대기자 확인
+      await supabase.from('pc_status').update({ free: true, user_name: null, phone: null, start_time: null, end_time: null, end_ms: null }).eq('pc_key', pcKey);
       continue;
     }
     next = candidate;
+    break;
   }
-  if (!next) return res.status(400).json({ error: '배정 가능한 대기자 없음' });
-  const t = nowStr(); const endMs = Date.now() + 60 * 60 * 1000;
-  const endTimeStr = new Date(endMs).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', timeZone: KR_TZ, hour12: false });
-  await Promise.all([
-    supabase.from('pc_status').update({ free: false, user_name: next.name, phone: next.phone, start_time: t, end_time: endTimeStr, end_ms: endMs }).eq('pc_key', pcKey),
-    supabase.from('records').insert({ date: todayStr(), time: t, name: next.name, phone: next.phone, facility: 'PC', booth: pcKey, game: '-', active: true, grade: next.grade||'-', gender: next.gender||'-' }),
-  ]);
+  if (!next) {
+    await refreshAndBroadcast();
+    return res.status(400).json({ error: `배정 가능한 대기자 없음${skipped.length ? ` (다른 시설 이용 중 또는 오늘 이용 횟수 소진: ${skipped.join(', ')})` : ''}` });
+  }
+  await supabase.from('records').insert({ date: todayStr(), time: t, name: next.name, phone: next.phone, facility: 'PC', booth: pcKey, game: '-', active: true, grade: next.grade||'-', gender: next.gender||'-' });
   if (pcTimers[pcKey]) clearTimeout(pcTimers[pcKey]);
   pcTimers[pcKey] = setTimeout(() => endPC(pcKey, true), 60 * 60 * 1000);
   setPCCommand(pcKey, 'wakeup');
-  await refreshAndBroadcast('notify', { type: 'queue_assign', message: `대기자 ${next.name} → ${pcKey} 자동 배정 완료 💡 켜기 명령 전송` });
-  res.json({ ok: true });
+  const skipMsg = skipped.length ? ` (${skipped.join(', ')}님은 다른 시설 이용 중 등으로 순서 유지)` : '';
+  await refreshAndBroadcast('notify', { type: 'queue_assign', message: `대기자 ${next.name} → ${pcKey} 자동 배정 완료 💡 켜기 명령 전송${skipMsg}` });
+  res.json({ ok: true, name: next.name, skipped });
 });
 
 // ===================== API: 코인노래방 대기 =====================
