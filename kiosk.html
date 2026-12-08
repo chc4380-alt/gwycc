@@ -45,6 +45,31 @@ body{font-family:'Noto Sans KR',sans-serif;background:#f0f4f0;color:var(--txt);m
 .kr-req span{flex:1;}
 .kr-req button{background:rgba(255,255,255,.95);color:#5b21b6;border:none;border-radius:8px;padding:8px 12px;font-size:12px;font-weight:700;font-family:inherit;cursor:pointer;white-space:nowrap;}
 
+/* 노래방 승인 큰 안내창 */
+.kr-big{position:fixed;inset:0;z-index:900;background:rgba(0,0,0,.65);display:none;flex-direction:column;align-items:center;gap:16px;padding:20px;overflow-y:auto;}
+.kr-big.open{display:flex;}
+.kr-card{width:100%;max-width:560px;background:#fff;border-radius:24px;overflow:hidden;text-align:center;box-shadow:var(--shl);word-break:keep-all;flex-shrink:0;}
+.kr-card:first-child{margin-top:auto;}.kr-card:last-child{margin-bottom:auto;}
+.kr-top{background:var(--pur);color:#fff;padding:26px 20px;}
+.kr-req.agreed{background:#15803d;}
+.kr-terms{list-style:none;padding:20px 22px 4px;text-align:left;}
+.kr-terms li{display:flex;gap:12px;align-items:flex-start;font-size:18px;font-weight:700;line-height:1.5;padding:10px 0;border-bottom:1px solid var(--bd);}
+.kr-terms span{font-size:26px;line-height:1.1;}
+.kr-agree{display:flex;align-items:center;justify-content:center;gap:12px;margin:18px 22px 0;padding:16px;border:2px solid #15803d;border-radius:12px;font-size:20px;font-weight:900;cursor:pointer;background:var(--g4);}
+.kr-agree input{width:30px;height:30px;accent-color:#15803d;}
+.kr-mic{font-size:44px;font-weight:900;color:#15803d;padding-top:22px;line-height:1.2;}
+.kr-btns button:disabled{background:#d1d5db;color:#6b7280;cursor:not-allowed;}
+.kr-card.approved .kr-top,.kr-card.agreed .kr-top{background:#15803d;}
+.kr-card.rejected .kr-top,.kr-card.expired .kr-top{background:#b91c1c;}
+.kr-em{font-size:72px;line-height:1.1;}
+.kr-h{font-size:34px;font-weight:900;line-height:1.3;margin-top:8px;}
+.kr-who{font-size:18px;font-weight:700;margin-top:6px;}
+.kr-msg{padding:24px 22px 8px;font-size:24px;font-weight:900;line-height:1.5;}
+.kr-sub{padding:0 22px;font-size:16px;color:var(--txt2);line-height:1.6;}
+.kr-btns{display:flex;gap:10px;padding:22px;}
+.kr-btns button{flex:1;min-height:58px;border:none;border-radius:12px;font-size:17px;font-weight:700;font-family:inherit;cursor:pointer;background:var(--g1);color:#fff;}
+.kr-btns button.gray{background:#e5e7eb;color:var(--txt);}
+
 /* BODY */
 .body{padding:16px 14px 40px;}
 .sec-label{font-size:11px;font-weight:700;color:var(--txt2);letter-spacing:1.5px;text-transform:uppercase;margin-bottom:10px;padding-left:2px;}
@@ -560,6 +585,9 @@ hr.dv{border:none;border-top:1px solid var(--bd);margin:14px 0;}
   </div>
 </div>
 
+<!-- 노래방 승인 큰 안내창 -->
+<div class="kr-big" id="kr-big" role="alert"></div>
+
 <div class="toast" id="toast"></div>
 
 <script>
@@ -998,16 +1026,67 @@ async function submitPCQueue(){
 
 // ===================== 노래방 신청 상태 (선생님 승인) =====================
 function krPendingBooths(){return (state.karaokeRequests||[]).filter(r=>r.status==='pending').map(r=>r.booth);}
+// 화면에 보여줄 신청. 승인된 것은 그 부스의 최근 신청이고 아직 이용 중일 때만 (반납하면 안내도 사라진다)
+function krVisible(){
+  const all=state.karaokeRequests||[];
+  return all.filter(r=>!['approved','agreed'].includes(r.status)||(
+    state.records.some(x=>x.facility==='코인노래방'&&x.booth===r.booth&&x.active)&&!all.some(o=>o.booth===r.booth&&o.id>r.id)));
+}
 function renderKaraokeRequests(){
   const text={
     pending:r=>`⏳ ${r.booth} ${r.name}님 — 선생님 승인을 기다리고 있어요`,
-    approved:r=>`✅ ${r.booth} ${r.name}님 승인! 카운터에서 선생님께 마이크를 받으세요`,
+    approved:r=>`✅ ${r.booth} ${r.name}님 승인! 이용 안내에 동의해 주세요`,
+    agreed:r=>`🎤 ${r.booth} ${r.name}님 — 카운터에서 ${r.mics}와 커버를 가져가세요`,
     rejected:r=>`❌ ${r.booth} ${r.name}님 신청이 승인되지 않았어요. ${r.reason||'선생님께 문의해 주세요'}`,
     expired:r=>`⏰ ${r.booth} ${r.name}님 — 선생님이 자리에 없어 취소됐어요. 다시 신청해 주세요`,
   };
-  document.getElementById('kr-requests').innerHTML=(state.karaokeRequests||[]).filter(r=>text[r.status]).map(r=>
-    `<div class="kr-req ${r.status}"><span>${text[r.status](r)}</span>${r.status==='pending'?`<button onclick="cancelKaraokeRequest(${r.id})">신청 취소</button>`:''}</div>`).join('');
+  document.getElementById('kr-requests').innerHTML=krVisible().filter(r=>text[r.status]).map(r=>
+    `<div class="kr-req ${r.status}"><span>${text[r.status](r)}</span>${['pending','approved'].includes(r.status)?`<button onclick="showKrBig('${krKey(r)}')">크게 보기</button>`:''}</div>`).join('');
+  renderKrBig();
 }
+// 큰 안내창: 승인 대기와 결과를 화면 가운데에 띄운다. 닫아도 위쪽 띠에는 남고, 상태가 바뀌면(승인 등) 다시 뜬다.
+const KR_BIG={
+  pending:{em:'⏳',h:'선생님 승인을 기다리는 중',msg:()=>'아직 노래방에 들어가지 마세요!',sub:'승인되면 이 화면에 안내가 나와요. 잠시만 기다려 주세요.'},
+  approved:{em:'✅',h:'승인됐어요!'},
+  agreed:{em:'🎤',h:'이제 들어가세요!',msg:r=>`카운터에서 마이크와 커버를 가져가서<br>${r.booth}로 들어가세요`,sub:'다 쓴 뒤에는 마이크를 카운터에 돌려놓고, 꼭 반납해 주세요.'},
+  rejected:{em:'❌',h:'승인되지 않았어요',msg:r=>r.reason||'선생님께 문의해 주세요',sub:''},
+  expired:{em:'⏰',h:'신청이 취소됐어요',msg:()=>'선생님이 확인하지 못했어요',sub:'잠시 후 다시 신청해 주세요.'},
+};
+const krClosed=new Set();
+let krBigHtml='';
+const krKey=r=>r.id+':'+r.status;
+function renderKrBig(){
+  const list=krVisible().filter(r=>KR_BIG[r.status]&&!krClosed.has(krKey(r)));
+  const html=list.map(r=>{const t=KR_BIG[r.status];return `<div class="kr-card ${r.status}">
+    <div class="kr-top"><div class="kr-em">${t.em}</div><div class="kr-h">${t.h}</div><div class="kr-who">${r.booth} · ${r.name}님${r.headcount>1?' · '+r.headcount+'명':''}</div></div>
+    ${r.status==='approved'?krTerms(r):`${r.status==='agreed'?`<div class="kr-mic">${r.mics}</div>`:''}<div class="kr-msg">${t.msg(r)}</div><div class="kr-sub">${t.sub}</div>
+    <div class="kr-btns">${r.status==='pending'?`<button class="gray" onclick="cancelKaraokeRequest(${r.id})">신청 취소</button><button onclick="closeKrBig('${krKey(r)}')">창 작게 하기</button>`:`<button onclick="closeKrBig('${krKey(r)}')">확인</button>`}</div>`}</div>`;}).join('');
+  if(html===krBigHtml)return;krBigHtml=html;
+  const el=document.getElementById('kr-big');
+  el.innerHTML=html;el.classList.toggle('open',!!html);
+}
+// 승인 뒤 이용 안내. 동의에 체크해야 마이크 번호와 입장 안내가 나온다.
+function krTerms(r){
+  return `<ul class="kr-terms">
+      <li><span>🎤</span><div>${r.booth}는 <b>${r.mics}</b>만 사용해요.</div></li>
+      <li><span>🧼</span><div>마이크 <b>커버를 꼭 가져가서</b> 씌우고 사용해요.</div></li>
+      <li><span>⚠️</span><div>마이크를 <b>잃어버리거나 망가뜨리면 이용자에게 책임</b>이 있어요.</div></li>
+      <li><span>↩️</span><div>다 쓰면 마이크를 카운터에 돌려놓고 반납해요.</div></li>
+    </ul>
+    <label class="kr-agree"><input type="checkbox" onchange="document.getElementById('kr-go-${r.id}').disabled=!this.checked">위 내용에 동의합니다</label>
+    <div class="kr-btns"><button class="gray" onclick="closeKrBig('${krKey(r)}')">창 작게 하기</button><button id="kr-go-${r.id}" disabled onclick="agreeKaraoke(${r.id},this)">동의하고 들어가기</button></div>`;
+}
+async function agreeKaraoke(id,btn){
+  btn.disabled=true;
+  try{
+    const r=await api('/api/karaoke/agree',{id});
+    if(r.ok){await fetchState();return;}
+    toast(r.error||'다시 시도해 주세요');
+  }catch(e){toast('서버 연결 오류');}
+  btn.disabled=false;
+}
+function closeKrBig(key){krClosed.add(key);renderKrBig();}
+function showKrBig(key){krClosed.delete(key);renderKrBig();}
 async function cancelKaraokeRequest(id){
   const last4=askLast4('신청을 취소하려면');if(!last4)return;
   try{
@@ -1087,7 +1166,7 @@ async function submitKaraokeUse(){
   const grade=krGrade.school+' '+krGrade.num;
   const genderInfo=(krMaleCount>0&&krFemaleCount>0)?`혼성(남${krMaleCount}·여${krFemaleCount})`:(krMaleCount>0)?`남(${krMaleCount}명)`:`여(${krFemaleCount}명)`;
   const total=krMaleCount+krFemaleCount;
-  try{const r=await api('/api/karaoke/request',{name,phone,booth:krSelBooth,grade,gender:genderInfo,headcount:total});if(r.ok){closeModal('ov-karaoke');window.scrollTo(0,0);toast('🎤 신청했어요! 선생님 승인을 기다려 주세요');fetchState();}else toast('신청 실패: '+(r.error||'다시 시도해 주세요'));}
+  try{const r=await api('/api/karaoke/request',{name,phone,booth:krSelBooth,grade,gender:genderInfo,headcount:total});if(r.ok){closeModal('ov-karaoke');window.scrollTo(0,0);fetchState();}else toast('신청 실패: '+(r.error||'다시 시도해 주세요'));}
   catch(e){toast('서버 연결 오류');}
 }
 async function submitKaraokeQueue(){
