@@ -218,6 +218,15 @@ hr.dv{border:none;border-top:1px solid var(--bd);margin:12px 0;}
 .power-card{border-radius:12px;padding:16px 12px;text-align:center;border:2px solid transparent;transition:all .3s;position:relative;}
 .power-card.on{background:linear-gradient(135deg,#052e16,#14532d);border-color:#22c55e;box-shadow:0 0 20px rgba(34,197,94,.3);}
 .power-card.off{background:#1f2937;border-color:#374151;}
+.power-card.locked{background:#172554;border-color:#3b82f6;}
+.power-card.warn{background:#451a03;border-color:#f59e0b;}
+.power-card.locked .pw-num,.power-card.locked .pw-label{color:#93c5fd;}
+.power-card.warn .pw-num,.power-card.warn .pw-label{color:#fcd34d;}
+.power-card.locked .pw-num,.power-card.warn .pw-num{font-size:28px;font-weight:900;}
+.power-card.locked .pw-indicator{background:#3b82f6;}
+.power-card.warn .pw-indicator{background:#f59e0b;}
+.pw-btn-lock{background:#3b82f6;color:white;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;font-family:'Noto Sans KR',sans-serif;}
+.pw-btn-lock:hover{background:#2563eb;}
 .power-card.on .pw-num{color:#4ade80;font-size:28px;font-weight:900;}
 .power-card.off .pw-num{color:#6b7280;font-size:28px;font-weight:900;}
 .pw-label{font-size:11px;font-weight:700;margin-top:4px;}
@@ -229,7 +238,7 @@ hr.dv{border:none;border-top:1px solid var(--bd);margin:12px 0;}
 .power-card.on .pw-indicator{background:#22c55e;box-shadow:0 0 8px #22c55e;animation:blink 2s infinite;}
 .power-card.off .pw-indicator{background:#374151;}
 @keyframes blink{0%,100%{opacity:1}50%{opacity:.4}}
-.pw-btns{display:flex;gap:4px;margin-top:10px;justify-content:center;}
+.pw-btns{display:flex;flex-wrap:wrap;gap:4px;margin-top:10px;justify-content:center;}
 .pw-btn-on{background:#22c55e;color:#052e16;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;font-family:'Noto Sans KR',sans-serif;transition:all .12s;}
 .pw-btn-on:hover{background:#16a34a;}
 .pw-btn-off{background:#ef4444;color:white;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;font-family:'Noto Sans KR',sans-serif;transition:all .12s;}
@@ -296,11 +305,12 @@ hr.dv{border:none;border-top:1px solid var(--bd);margin:12px 0;}
       <div class="page active" id="page-pc">
         <!-- 실시간 전원 상황판 -->
         <div class="sec-card" style="background:#111827;border:1px solid #374151;">
-          <div class="sec-title" style="color:#9ca3af;border-color:#374151;">⚡ PC 실시간 전원 상황판</div>
+          <div class="sec-title" style="color:#9ca3af;border-color:#374151;">⚡ PC 실시간 현황판</div>
           <div class="power-legend">
-            <span><span class="legend-dot" style="background:#22c55e;box-shadow:0 0 6px #22c55e;"></span>켜짐</span>
+            <span><span class="legend-dot" style="background:#22c55e;box-shadow:0 0 6px #22c55e;"></span>이용중</span>
+            <span><span class="legend-dot" style="background:#3b82f6;"></span>잠김</span>
             <span><span class="legend-dot" style="background:#374151;"></span>꺼짐</span>
-            <span><span class="legend-dot" style="background:#f59e0b;"></span>이용중</span>
+            <span><span class="legend-dot" style="background:#f59e0b;"></span>확인 필요</span>
             <span style="margin-left:auto;font-size:10px;" id="power-update-time"></span>
           </div>
           <div class="power-board" id="power-board"></div>
@@ -507,7 +517,13 @@ hr.dv{border:none;border-top:1px solid var(--bd);margin:12px 0;}
 
 <script>
 const SERVER='https://gwycc-production.up.railway.app';
-let adminPw='';
+let adminToken='',adminStarted=false;
+// 관리자 요청: 로그인 토큰을 붙이고, 만료(401)되면 로그인 화면으로 돌려보낸다
+async function adminFetch(path,opts={}){
+  const r=await fetch(SERVER+path,{...opts,headers:{...(opts.headers||{}),'x-admin-token':adminToken}});
+  if(r.status===401&&adminToken){logout();document.getElementById('pw-err').textContent='로그인이 만료되었습니다. 다시 로그인해 주세요';}
+  return r;
+}
 
 let state={records:[],pcStatus:{},pcQueue:[],karaokeQueue:[],poolQueue:[],notices:[],facilityStatus:{}};
 let recTab='all',recFilter='전체';
@@ -551,12 +567,12 @@ async function checkPw(){
     const r=await fetch(`${SERVER}/api/admin/verify`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pw:v})});
     const d=await r.json();
     if(d.ok){
-      adminPw=v;
+      adminToken=d.token;
       document.getElementById('pw-overlay').style.display='none';
       document.getElementById('main-layout').style.display='grid';
       initAdmin();
     }else{
-      document.getElementById('pw-err').textContent='비밀번호가 틀렸습니다';
+      document.getElementById('pw-err').textContent=d.error||'비밀번호가 틀렸습니다';
       document.getElementById('pw-in').value='';
       document.getElementById('pw-in').focus();
       setTimeout(()=>document.getElementById('pw-err').textContent='',2000);
@@ -566,20 +582,20 @@ async function checkPw(){
   }
 }
 function logout(){
-  adminPw='';
+  adminToken='';
   document.getElementById('pw-overlay').style.display='flex';
   document.getElementById('main-layout').style.display='none';
   document.getElementById('pw-in').value='';
-  if(sse){sse.close();sse=null;}
   setTimeout(()=>document.getElementById('pw-in').focus(),100);
 }
 
 function initAdmin(){
+  if(adminStarted){fetchState();return;} // 다시 로그인한 경우 타이머를 중복으로 만들지 않음
+  adminStarted=true;
   tickClock();setInterval(tickClock,1000);
   phoneMask('adm-pc-phone');
   connectSSE();
   setInterval(updateTimers,1000);
-  setInterval(fetchPowerStatus,5000); // 5초마다 전원 상태 갱신
 }
 
 let sseRetryDelay=1000;
@@ -589,25 +605,25 @@ function connectSSE(){
 }
 async function fetchState(){
   try{
-    const r=await fetch(`${SERVER}/api/state`);
+    const r=await adminFetch('/api/state');
     if(!r.ok)throw new Error('status '+r.status);
     const newState=await r.json();
     detectAndNotify(state,newState);
     state=newState;renderAll();
     setConn('ok','연결됨 ✓');
-    fetchPowerStatus();
   }catch(e){
     setConn('err','재연결 중...');
   }
 }
 function startPolling(){
   setInterval(()=>{
-    fetch(`${SERVER}/api/state`).then(r=>r.json()).then(newState=>{
+    if(!adminToken)return;
+    adminFetch('/api/state').then(r=>{if(!r.ok)throw new Error('status '+r.status);return r.json();}).then(newState=>{
       detectAndNotify(state,newState);
       state=newState;renderAll();
       setConn('ok','연결됨 ✓');
     }).catch(()=>setConn('err','재연결 중...'));
-  },30000);
+  },5000);
 }
 // 상태 변화 감지 → 알림 생성
 function detectAndNotify(prev,next){
@@ -636,51 +652,48 @@ function detectAndNotify(prev,next){
   }
 }
 
-// 전원 상태 가져오기
-async function fetchPowerStatus(){
-  try{
-    const r=await fetch(`${SERVER}/api/pc/power`);
-    const d=await r.json();
-    renderPowerBoard(d);
-  }catch(e){}
-}
-
-// 전원 상황판 렌더링
+// PC 현황판: 전원 신호와 이용 상태를 합쳐서 보여준다.
+// 잠금 프로그램은 이용 중이 아니면 잠그므로, 켜져 있고 이용자가 없으면 "잠김"이다. (직원 비밀번호로 잠시 연 것은 구분하지 못함)
 function renderPowerBoard(powerData){
   const board=document.getElementById('power-board');
   if(!board)return;
-  const now=new Date().toLocaleTimeString('ko-KR',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
   const updateEl=document.getElementById('power-update-time');
-  if(updateEl)updateEl.textContent='업데이트: '+now;
+  if(updateEl)updateEl.textContent='업데이트: '+nowStr();
 
   board.innerHTML='';
   for(let i=1;i<=6;i++){
     const k='PC'+i;
-    const pw=(powerData&&powerData[k])||{on:false};
+    const isOn=!!(powerData&&powerData[k]&&powerData[k].on);
     const usage=(state.pcStatus&&state.pcStatus[k])||{free:true};
-    const isOn=pw.on===true;
     const isUsing=!usage.free;
+    const insp=((state.facilityStatus||{})['pc'+i]||{}).inspection;
 
+    const start=`<button class="pw-btn-on" onclick="quickStartPC('${k}')">🔓 열기</button>`;
+    const lock=`<button class="pw-btn-lock" onclick="quickEndPC('${k}')">🔒 잠그기</button>`;
+    const off=`<button class="pw-btn-off" onclick="shutdownPC('${k}')">🔴 끄기</button>`;
+    const wake=`<button class="pw-btn-on" onclick="wakeupPC('${k}')">💡 켜기</button>`;
+    let cls,label,btns;
+    if(isOn&&isUsing){cls='on';label='🔓 이용중';btns=lock+off;}
+    else if(isOn){cls='locked';label='🔒 잠김';btns=(insp?'':start)+off;}
+    else if(isUsing){cls='warn';label='⚠️ 이용중인데 신호 없음';btns=wake+lock;}
+    else{cls='off';label='⚫ 꺼짐';btns=wake;}
+
+    const left=isUsing&&usage.endMs?Math.ceil((usage.endMs-Date.now())/60000):null;
     const card=document.createElement('div');
-    card.className='power-card '+(isOn?'on':'off');
-
-    const btnHtml=isOn
-      ?`<button class="pw-btn-off" onclick="shutdownPC('${k}')">🔴 끄기</button>`
-      :`<button class="pw-btn-on" onclick="wakeupPC('${k}')">💡 켜기</button>`;
-
+    card.className='power-card '+cls;
     card.innerHTML=`
       <div class="pw-indicator"></div>
       <div class="pw-num">${i}번</div>
-      <div class="pw-label">${isOn?'🟢 켜짐':'⚫ 꺼짐'}</div>
-      <div class="pw-user">${isUsing?(usage.user||'이용중'):'대기중'}</div>
-      <div class="pw-remain" id="pw-remain-${k}">${isUsing&&usage.endTime?'종료 ~'+usage.endTime:''}</div>
-      <div class="pw-btns">${btnHtml}</div>
+      <div class="pw-label">${label}</div>
+      <div class="pw-user">${isUsing?(usage.user||''):insp?'🔧 점검중':''}</div>
+      <div class="pw-remain">${left===null?'':left>0?`${left}분 남음 (~${usage.endTime})`:'시간 종료'}</div>
+      <div class="pw-btns">${btns}</div>
     `;
     board.appendChild(card);
   }
 }
 
-function refreshPower(){fetchPowerStatus();toast('🔄 전원 상태 새로고침');}
+function refreshPower(){fetchState();toast('🔄 현황 새로고침');}
 
 async function wakeupAllPC(){
   if(!confirm('모든 PC를 켜시겠습니까?'))return;
@@ -688,7 +701,7 @@ async function wakeupAllPC(){
   toast('💡 전체 켜기 명령 전송 완료');
 }
 async function shutdownAllPC(){
-  if(!confirm('모든 PC를 끄시겠습니까?'))return;
+  if(!confirm('모든 PC를 끄시겠습니까?\n이용 중인 PC도 저장 없이 꺼집니다.\n방금 반납한 PC는 꺼지지 않을 수 있으니 1분 뒤 다시 눌러주세요.'))return;
   for(let i=1;i<=6;i++){await api('/api/pc/shutdown',{pcKey:'PC'+i});}
   toast('🔴 전체 끄기 명령 전송 완료');
 }
@@ -761,9 +774,9 @@ function updateTimers(){
     rem.textContent=`남은: ${Math.floor(diff/60000)}분 ${Math.floor((diff%60000)/1000)}초`;
   }
 }
-async function quickStartPC(k){const name=prompt(`${k} 이용자:`);if(!name)return;const phone=prompt('연락처:')||'-';const r=await api('/api/pc/start',{name,phone,pcKey:k});if(r.ok)toast(`✅ ${k} 시작: ${name}`);else toast('시작 실패: '+(r.error||'오류'));}
-async function quickEndPC(k){if(!confirm(`${k} 종료?`))return;await api('/api/pc/end',{pcKey:k});toast(`${k} 종료`);}
-async function assignQueue(k){if(!confirm(`대기 1순위 → ${k} 배정?`))return;const r=await api('/api/pc/queue-assign',{pcKey:k});if(r.ok)toast('배정 완료');else toast('배정 실패: '+(r.error||'오류'));}
+async function quickStartPC(k){const name=prompt(`${k} 이용자:`);if(!name)return;const phone=prompt('연락처:')||'-';const r=await api('/api/pc/start',{name,phone,pcKey:k});if(r.ok)toast(`✅ ${k} 시작: ${name}`);else toast('시작 실패: '+(r.error||'오류'));fetchState();}
+async function quickEndPC(k){if(!confirm(`${k} 이용을 종료하고 잠그시겠습니까?\n열려 있는 프로그램은 저장 없이 닫힙니다.`))return;const r=await api('/api/pc/end',{pcKey:k});toast(r.ok?`🔒 ${k} 이용 종료`:'종료 실패: '+(r.error||'오류'));fetchState();}
+async function assignQueue(k){if(!confirm(`대기 1순위 → ${k} 배정?`))return;const r=await api('/api/pc/queue-assign',{pcKey:k});if(r.ok)toast('배정 완료'+(r.name?' — '+r.name:''));else toast('배정 실패: '+(r.error||'오류'));}
 async function wakeupPC(k){
   if(!confirm(`${k} PC를 켜시겠습니까?\n(에이전트가 실행 중이어야 합니다)`))return;
   const r=await api('/api/pc/wakeup',{pcKey:k});
@@ -805,6 +818,7 @@ async function adminStartPC(){
   } else toast(d.error||'오류');
 }
 function renderAdmPCChips(){
+  if(adminSelPC&&state.pcStatus[adminSelPC]&&!state.pcStatus[adminSelPC].free)adminSelPC=null;
   const g=document.getElementById('adm-pc-chips');g.innerHTML='';
   for(let i=1;i<=6;i++){
     const k='PC'+i,s=state.pcStatus[k]||{free:true};
@@ -812,6 +826,7 @@ function renderAdmPCChips(){
     c.style.cssText=`padding:7px 14px;border-radius:20px;font-size:12px;font-weight:600;cursor:${s.free?'pointer':'not-allowed'};border:1.5px solid ${s.free?'var(--bd)':'#fca5a5'};background:${s.free?'var(--bg)':'var(--red2)'};color:${s.free?'var(--txt)':'#b91c1c'};transition:all .14s;user-select:none;`;
     c.textContent=k+(s.free?'':' (이용중)');
     if(s.free)c.onclick=()=>{document.getElementById('adm-pc-chips').querySelectorAll('div').forEach(x=>{x.style.background='var(--bg)';x.style.color='var(--txt)';x.style.borderColor='var(--bd)';});c.style.background='var(--g1)';c.style.color='white';c.style.borderColor='var(--g1)';adminSelPC=k;};
+    if(adminSelPC===k){c.style.background='var(--g1)';c.style.color='white';c.style.borderColor='var(--g1)';}
     g.appendChild(c);
   }
 }
@@ -875,7 +890,7 @@ async function removeKaraokeQueue(id){
 }
 async function assignKaraokeQueue(booth){
   if(!confirm(`대기 1순위를 ${booth}에 배정하시겠습니까?`))return;
-  const r=await fetch(`${SERVER}/api/karaoke/queue-assign`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({booth})});
+  const r=await adminFetch('/api/karaoke/queue-assign',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({booth})});
   const d=await r.json();
   if(d.ok)toast(`✅ ${booth} 배정 완료!`);
   else toast('오류: '+(d.error||'알 수 없음'));
@@ -934,7 +949,7 @@ async function removePoolQueue(id){
 }
 async function assignPoolQueue(booth){
   if(!confirm(`대기 1순위를 ${booth}에 배정하시겠습니까?`))return;
-  const r=await fetch(`${SERVER}/api/pool/queue-assign`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({booth})});
+  const r=await adminFetch('/api/pool/queue-assign',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({booth})});
   const d=await r.json();
   if(d.ok)toast(`✅ ${booth} 배정 완료!`);
   else toast('오류: '+(d.error||'알 수 없음'));
@@ -956,8 +971,16 @@ function renderOthers(){
     const active=state.records.filter(r=>r.facility===fac&&r.active);
     const row=document.createElement('div');row.className='fr';
     row.innerHTML=`<span class="fr-label">${fac}</span><span class="fr-status ${active.length?'busy':'ok'}">${active.length?'이용중 '+active.length+'명':'✓ 여유'}</span><span style="flex:1"></span>`;
-    if(active.length){const b=document.createElement('button');b.className='btn-sm bs-r';b.textContent='전체종료';b.onclick=async()=>{for(const r of active)await api('/api/end',{facility:fac,booth:r.booth});toast(fac+' 전체 종료');};row.appendChild(b);}
+    if(active.length){const b=document.createElement('button');b.className='btn-sm bs-r';b.textContent='전체종료';b.onclick=async()=>{for(const r of active)await api('/api/end',{id:r.id});toast(fac+' 전체 종료');};row.appendChild(b);}
     el.appendChild(row);
+    // 팀별 종료
+    active.forEach(r=>{
+      const tr=document.createElement('div');tr.className='fr';
+      tr.innerHTML=`<span class="fr-status busy">● ${r.name}${r.headcount>1?' '+r.headcount+'명':''}${r.game&&r.game!=='-'?' · 🎲 '+r.game:''}</span><span style="flex:1"></span>`;
+      const b=document.createElement('button');b.className='btn-sm bs-r';b.textContent='종료';
+      b.onclick=async()=>{const d=await api('/api/end',{id:r.id});toast(d.ok?r.name+' 종료':'오류: '+(d.error||''));fetchState();};
+      tr.appendChild(b);el.appendChild(tr);
+    });
   });
 }
 
@@ -1042,14 +1065,14 @@ async function addNotice(){
   const content=document.getElementById('notice-content').value.trim();
   if(!title){toast('제목을 입력해 주세요');return;}
   if(!content){toast('내용을 입력해 주세요');return;}
-  const r=await fetch(`${SERVER}/api/notices`,{method:'POST',headers:{'Content-Type':'application/json','x-admin-pw':adminPw},body:JSON.stringify({title,content})});
+  const r=await adminFetch('/api/notices',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title,content})});
   const d=await r.json();
   if(d.ok){document.getElementById('notice-title').value='';document.getElementById('notice-content').value='';toast('📢 공지사항 등록 완료!');}
   else toast('등록 실패: '+(d.error||''));
 }
 async function deleteNotice(id){
   if(!confirm('공지사항을 삭제하시겠습니까?'))return;
-  await fetch(`${SERVER}/api/notices/${id}`,{method:'DELETE',headers:{'x-admin-pw':adminPw}});
+  await adminFetch(`/api/notices/${id}`,{method:'DELETE'});
   toast('공지사항 삭제');
 }
 
@@ -1088,7 +1111,7 @@ async function populateDateFilter(){
   if(!msel)return;
   const cur=msel.value||'전체';
   try{
-    const r=await fetch(`${SERVER}/api/records/dates`,{headers:{'x-admin-pw':adminPw}});
+    const r=await adminFetch('/api/records/dates');
     const d=await r.json();
     const dates=d.dates||[];
     // 날짜에서 월 추출: "2026. 6. 9." → "2026년 6월"
@@ -1117,7 +1140,7 @@ async function onMonthChange(){
   }
   // 해당 월의 날짜 목록 가져오기
   try{
-    const r=await fetch(`${SERVER}/api/records/dates`,{headers:{'x-admin-pw':adminPw}});
+    const r=await adminFetch('/api/records/dates');
     const d=await r.json();
     const allDates=d.dates||[];
     const mm=month.match(/(\d+)년 (\d+)월/);
@@ -1163,7 +1186,7 @@ async function renderRecTable(){
   if(tb)tb.innerHTML='<tr><td colspan="12" style="text-align:center;padding:20px;color:#9ca3af;">불러오는 중...</td></tr>';
 
   try{
-    const r=await fetch(`${SERVER}/api/records?date=${encodeURIComponent(apiDate)}`,{headers:{'x-admin-pw':adminPw}});
+    const r=await adminFetch(`/api/records?date=${encodeURIComponent(apiDate)}`);
     const d=await r.json();
     let data=d.records||[];
 
@@ -1193,7 +1216,7 @@ async function renderRecTable(){
 async function deleteRecord(id){
   if(!confirm('이 기록을 삭제하시겠습니까?'))return;
   try{
-    const r=await fetch(`${SERVER}/api/record/${id}`,{method:'DELETE',headers:{'x-admin-pw':adminPw}});
+    const r=await adminFetch(`/api/record/${id}`,{method:'DELETE'});
     const d=await r.json();
     if(d.ok){toast('🗑️ 기록 삭제 완료');renderRecTable();}
     else toast('삭제 실패: '+d.error);
@@ -1240,7 +1263,7 @@ async function printByBoothFull(){
   const targetDate=(dateVal&&dateVal!=='전체')?dateVal:todayStr();
   let data;
   try{
-    const r=await fetch(`${SERVER}/api/records?date=${encodeURIComponent(targetDate)}`,{headers:{'x-admin-pw':adminPw}});
+    const r=await adminFetch(`/api/records?date=${encodeURIComponent(targetDate)}`);
     const d=await r.json();
     data=(d.records||[]).slice().sort((a,b)=>a.id-b.id);
   }catch(e){toast('조회 실패');return;}
@@ -1363,7 +1386,7 @@ async function loadStats(){
   body.innerHTML='<div style="text-align:center;padding:20px;color:var(--txt2);">불러오는 중...</div>';
   let data;
   try{
-    const r=await fetch(`${SERVER}/api/records?date=전체`,{headers:{'x-admin-pw':adminPw}});
+    const r=await adminFetch(`/api/records?date=${encodeURIComponent('전체')}`);
     const d=await r.json();
     data=d.records||[];
   }catch(e){
@@ -1457,7 +1480,7 @@ function closeOv(id){document.getElementById(id).classList.remove('open');}
 
 // ===================== HELPERS =====================
 async function api(path,body){
-  const r=await fetch(SERVER+path,{method:'POST',headers:{'Content-Type':'application/json','x-admin-pw':adminPw},body:JSON.stringify(body)});
+  const r=await adminFetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   return r.json();
 }
 function phoneMask(id){
