@@ -26,6 +26,10 @@ app.use(express.json());
 app.get(/^\/([a-z]+\.html)$/, (req, res) => {
   res.sendFile(req.params[0], { root: __dirname }, err => { if (err && !res.headersSent) res.sendStatus(404); });
 });
+// 선생님 승인 화면을 휴대폰 앱처럼 쓰는 데 필요한 파일
+for (const file of ['approve-sw.js', 'approve.webmanifest', 'approve-icon.png']) {
+  app.get('/' + file, (req, res) => res.sendFile(file, { root: __dirname }, err => { if (err && !res.headersSent) res.sendStatus(404); }));
+}
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Headers', 'Content-Type, x-admin-token');
@@ -200,7 +204,7 @@ async function getState(forceRefresh = false) {
   const facilityStatus = {};
   (fsRes.data || []).forEach(f => { facilityStatus[f.id] = { inspection: f.inspection, msg: f.inspection_msg }; });
 
-  const result = { records, pcStatus, pcQueue, karaokeQueue, poolQueue, notices, facilityStatus, pcPowerStatus };
+  const result = { records, pcStatus, pcQueue, karaokeQueue, poolQueue, notices, facilityStatus, pcPowerStatus, karaokeRequests };
 
   stateCache = result;
   stateCacheTime = now;
@@ -214,6 +218,9 @@ function maskName(name) {
   if (c.length <= 1) return c.join('');
   if (c.length === 2) return c[0] + '*';
   return c[0] + '*'.repeat(c.length - 2) + c[c.length - 1];
+}
+function publicRequest(r) {
+  return { id: r.id, booth: r.booth, name: maskName(r.name), headcount: r.headcount, time: r.time, status: r.status === 'processing' ? 'pending' : r.status, reason: r.reason };
 }
 function publicState(state) {
   const queue = q => q.map(x => ({ id: x.id, name: maskName(x.name), time: x.time }));
@@ -229,6 +236,7 @@ function publicState(state) {
     pcStatus,
     pcQueue: queue(state.pcQueue), karaokeQueue: queue(state.karaokeQueue), poolQueue: queue(state.poolQueue),
     notices: state.notices, facilityStatus: state.facilityStatus, pcPowerStatus: state.pcPowerStatus,
+    karaokeRequests: state.karaokeRequests.map(publicRequest),
   };
 }
 
@@ -323,6 +331,7 @@ app.get('/api/state', async (req, res) => {
   res.header('Cache-Control', 'no-store');
   try {
     const state = await getState();
+    sweepRequests();
     res.json(req.isAdmin ? state : publicState(state));
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
@@ -453,6 +462,7 @@ app.post('/api/register', rateLimit(), async (req, res) => {
   grade = sanitizeText(grade, 20);
   gender = sanitizeText(gender, 20);
   if (!name || !phone) return res.status(400).json({ error: '필수 항목 누락' });
+  if (facility === KARAOKE && !req.isAdmin) return res.status(403).json({ error: '노래방은 선생님 승인이 필요합니다. 화면을 새로고침한 뒤 다시 신청해주세요' });
   if (await hasActiveUsage(phone)) return res.status(409).json({ error: '이미 다른 시설을 이용 중입니다' });
   const { data, error } = await supabase.from('records').insert({
     date: todayStr(), time: nowStr(), name, phone, facility, booth: booth || '-',
@@ -598,6 +608,7 @@ app.post('/api/karaoke/queue', rateLimit(), async (req, res) => {
 app.post('/api/karaoke/queue-assign', requireAdmin, async (req, res) => {
   const { booth } = req.body;
   if (!booth) return res.status(400).json({ error: 'booth 필요' });
+  if (boothRequested(booth)) return res.status(409).json({ error: '승인을 기다리는 신청이 있는 부스입니다' });
   const { data: queue } = await supabase.from('karaoke_queue').select('*').order('id').limit(1);
   if (!queue?.length) return res.status(400).json({ error: '대기자 없음' });
   const next = queue[0];
@@ -614,6 +625,287 @@ app.post('/api/karaoke/queue-assign', requireAdmin, async (req, res) => {
 });
 
 app.post('/api/karaoke/queue-remove', (req, res) => cancelQueue('karaoke_queue', req, res));
+
+// ===================== 코인노래방 이용 신청 → 선생님 승인 =====================
+// 신청은 최대 10분만 쓰이므로 메모리에만 둔다. (서버가 다시 시작되면 대기 중인 신청은 사라지고 다시 신청하면 된다)
+const KARAOKE = '코인노래방';
+const KARAOKE_BOOTHS = ['1번 부스', '2번 부스'];
+const REQUEST_TTL_MS = 10 * 60000;   // 응답이 없으면 자동 취소
+const REQUEST_SHOW_MS = 3 * 60000;   // 처리 결과를 화면에 보여주는 시간
+const karaokeRequests = [];          // getState가 이 배열을 그대로 참조하므로 새 배열로 바꾸지 말 것
+let lastRequestId = 0;
+
+function closeRequest(r, status, by, reason) {
+  r.status = status; r.by = by || ''; r.reason = reason || ''; r.closedAt = Date.now();
+}
+function sweepRequests() {
+  const now = Date.now();
+  for (let i = karaokeRequests.length - 1; i >= 0; i--) {
+    const r = karaokeRequests[i];
+    if (r.status === 'pending' && now >= r.expiresAt) closeRequest(r, 'expired');
+    if (r.closedAt && now - r.closedAt > REQUEST_SHOW_MS) karaokeRequests.splice(i, 1);
+  }
+}
+setInterval(sweepRequests, 5000);
+// 승인 처리 중(processing)인 신청도 자리를 잡고 있는 것으로 본다
+const isOpenRequest = r => r.status === 'pending' || r.status === 'processing';
+const boothRequested = booth => karaokeRequests.some(r => r.booth === booth && isOpenRequest(r));
+async function boothInUse(booth) {
+  const { data, error } = await supabase.from('records').select('id')
+    .eq('facility', KARAOKE).eq('booth', booth).eq('date', todayStr()).eq('active', true).limit(1);
+  if (error) throw new Error(error.message);
+  return data.length > 0;
+}
+
+app.post('/api/karaoke/request', rateLimit(), async (req, res) => {
+  try {
+    const b = req.body || {};
+    const name = sanitizeText(b.name, 30);
+    const phone = formatPhone(sanitizeText(b.phone, 20) || '');
+    const { booth } = b;
+    if (!name || !phone) return res.status(400).json({ error: '필수 항목 누락' });
+    if (phone.replace(/\D/g, '').length < 10) return res.status(400).json({ error: '연락처를 끝까지 입력해 주세요' });
+    const idx = KARAOKE_BOOTHS.indexOf(booth);
+    if (idx < 0) return res.status(400).json({ error: '부스를 선택해 주세요' });
+    const state = await getState();
+    if ((state.facilityStatus['karaoke' + (idx + 1)] || {}).inspection) return res.status(409).json({ error: '점검 중인 부스입니다' });
+    if (await hasActiveUsage(phone)) return res.status(409).json({ error: '이미 다른 시설을 이용 중입니다' });
+    if (await boothInUse(booth)) return res.status(409).json({ error: '이미 이용 중인 부스입니다' });
+    // 여기부터 push까지는 기다리는 작업이 없어 동시에 신청해도 한 팀만 통과한다
+    sweepRequests();
+    if (boothRequested(booth)) return res.status(409).json({ error: '다른 팀이 승인을 기다리는 부스입니다' });
+    if (karaokeRequests.some(r => r.phone === phone && isOpenRequest(r))) return res.status(409).json({ error: '이미 승인을 기다리는 신청이 있습니다' });
+    const now = Date.now();
+    lastRequestId = Math.max(now, lastRequestId + 1);
+    const r = {
+      id: lastRequestId, name, phone, booth, time: nowStr(),
+      grade: sanitizeText(b.grade, 20) || '-', gender: sanitizeText(b.gender, 20) || '-',
+      headcount: Math.min(40, Math.max(1, Math.floor(Number(b.headcount)) || 1)),
+      status: 'pending', by: '', reason: '', expiresAt: now + REQUEST_TTL_MS, closedAt: 0,
+    };
+    karaokeRequests.push(r);
+    pushToStaff().catch(e => console.error('[알림 오류]', e.message));
+    res.json({ ok: true, id: r.id });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/karaoke/request-cancel', (req, res) => {
+  sweepRequests();
+  const r = karaokeRequests.find(x => x.id === Number((req.body || {}).id));
+  if (!r || r.status !== 'pending') return res.status(409).json({ error: '이미 처리된 신청입니다' });
+  if (!checkOwner(req, res, 'karaoke_request:' + r.id, r.phone)) return;
+  closeRequest(r, 'cancelled');
+  res.json({ ok: true });
+});
+
+// ===================== 선생님 휴대폰 (승인 화면) =====================
+// 관리자 화면에서 만든 1회용 번호로 휴대폰을 등록하면 그 휴대폰만의 토큰을 준다.
+// 이 토큰으로는 노래방 신청 확인·승인만 할 수 있다. (관리자 비밀번호를 휴대폰에 넣지 않기 위함)
+const ENROLL_MS = 10 * 60000;
+const enrollCodes = new Map();       // 번호 → { name, exp }
+let staffDevices = new Map();        // id → { id, name, token_hash, subscription }
+let vapid = null;                    // { publicKey, privateJwk }
+let staffStoreError = '아직 불러오지 않았습니다';
+let staffStoreLoading = null;
+const sha256 = v => crypto.createHash('sha256').update(String(v)).digest('hex');
+
+async function loadVapid() {
+  const read = async () => {
+    const { data, error } = await supabase.from('app_settings').select('*').eq('key', 'vapid').limit(1);
+    if (error) throw new Error(error.message);
+    return data[0] && data[0].value;
+  };
+  const saved = await read();
+  if (saved) return saved;
+  const privateJwk = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ format: 'jwk' });
+  const publicKey = Buffer.concat([Buffer.from([4]), Buffer.from(privateJwk.x, 'base64url'), Buffer.from(privateJwk.y, 'base64url')]).toString('base64url');
+  const { error } = await supabase.from('app_settings').insert({ key: 'vapid', value: { publicKey, privateJwk } });
+  // 배포가 겹쳐 다른 서버가 먼저 저장했을 수 있으므로 저장된 값을 다시 읽는다
+  const now = await read();
+  if (!now) throw new Error(error ? error.message : '알림 키를 저장하지 못했습니다');
+  return now;
+}
+// DB 표가 없거나 연결이 안 되면 false. 이때도 관리자 화면에서의 승인은 동작한다.
+function ensureStaffStore() {
+  if (!staffStoreError) return Promise.resolve(true);
+  if (!staffStoreLoading) {
+    staffStoreLoading = (async () => {
+      try {
+        const keys = await loadVapid();
+        const { data, error } = await supabase.from('staff_devices').select('*');
+        if (error) throw new Error(error.message);
+        vapid = keys;
+        staffDevices = new Map(data.map(d => [d.id, d]));
+        staffStoreError = '';
+        return true;
+      } catch (e) {
+        staffStoreError = e.message || 'DB 오류';
+        console.warn('[선생님 휴대폰] 준비 안 됨:', staffStoreError);
+        return false;
+      } finally { staffStoreLoading = null; }
+    })();
+  }
+  return staffStoreLoading;
+}
+
+async function requireDevice(req, res, next) {
+  if (!(await ensureStaffStore())) return res.status(503).json({ error: '서버 준비 중입니다. 잠시 후 다시 시도해주세요' });
+  const [id, secret] = String(req.headers['x-staff-token'] || '').split('.');
+  const d = staffDevices.get(id);
+  if (!d || !secret || !safeEqual(sha256(secret), d.token_hash)) return res.status(401).json({ error: '등록되지 않은 휴대폰입니다' });
+  req.device = d;
+  next();
+}
+function requireStaff(req, res, next) {
+  return req.isAdmin ? next() : requireDevice(req, res, next);
+}
+
+app.get('/api/staff/devices', requireAdmin, async (req, res) => {
+  res.header('Cache-Control', 'no-store');
+  if (!(await ensureStaffStore())) return res.json({ ok: false, error: staffStoreError, devices: [] });
+  res.json({ ok: true, devices: [...staffDevices.values()].map(d => ({ id: d.id, name: d.name, push: !!d.subscription })) });
+});
+app.post('/api/staff/code', requireAdmin, async (req, res) => {
+  const name = sanitizeText((req.body || {}).name, 20);
+  if (!name) return res.status(400).json({ error: '선생님 이름을 입력해 주세요' });
+  if (!(await ensureStaffStore())) return res.status(503).json({ error: 'DB 준비가 필요합니다: ' + staffStoreError });
+  for (const [c, v] of enrollCodes) if (v.exp < Date.now()) enrollCodes.delete(c);
+  const code = String(crypto.randomInt(0, 1e8)).padStart(8, '0');
+  enrollCodes.set(code, { name, exp: Date.now() + ENROLL_MS });
+  res.json({ ok: true, code });
+});
+app.post('/api/staff/enroll', async (req, res) => {
+  const key = 'enroll:' + req.ip;
+  if (isLocked(key, 10)) return res.status(429).json({ error: '여러 번 틀려 잠겼습니다. 10분 후 다시 시도해주세요' });
+  const code = String((req.body || {}).code || '').replace(/\D/g, '');
+  const entry = enrollCodes.get(code);
+  if (!entry || entry.exp < Date.now()) {
+    noteFailure(key);
+    return res.status(403).json({ error: '번호가 맞지 않거나 시간이 지났습니다' });
+  }
+  enrollCodes.delete(code); // 한 번만 쓸 수 있다
+  const id = crypto.randomBytes(8).toString('hex');
+  const secret = crypto.randomBytes(32).toString('hex');
+  const device = { id, name: entry.name, token_hash: sha256(secret), subscription: null };
+  const { error } = await supabase.from('staff_devices').insert(device);
+  if (error) {
+    enrollCodes.set(code, entry);
+    return res.status(500).json({ error: error.message });
+  }
+  staffDevices.set(id, device);
+  failures.delete(key);
+  res.json({ ok: true, token: id + '.' + secret });
+});
+app.delete('/api/staff/devices/:id', requireAdmin, async (req, res) => {
+  const { error } = await supabase.from('staff_devices').delete().eq('id', req.params.id);
+  if (error) return res.status(500).json({ error: error.message });
+  staffDevices.delete(req.params.id);
+  res.json({ ok: true });
+});
+
+app.get('/api/staff/me', requireDevice, (req, res) => {
+  res.header('Cache-Control', 'no-store');
+  res.json({ ok: true, name: req.device.name, vapidKey: vapid.publicKey });
+});
+app.get('/api/staff/requests', requireStaff, (req, res) => {
+  res.header('Cache-Control', 'no-store');
+  sweepRequests();
+  res.json({ requests: karaokeRequests.map(r => ({ ...publicRequest(r), grade: r.grade, gender: r.gender, by: r.by })) });
+});
+app.post('/api/staff/decide', requireStaff, async (req, res) => {
+  sweepRequests();
+  const { id, approve } = req.body || {};
+  if (typeof approve !== 'boolean') return res.status(400).json({ error: '승인 여부가 필요합니다' });
+  const r = karaokeRequests.find(x => x.id === Number(id));
+  if (!r || r.status !== 'pending') return res.status(409).json({ error: '이미 처리된 신청입니다' });
+  const by = req.isAdmin ? '관리자 화면' : req.device.name;
+  if (!approve) {
+    closeRequest(r, 'rejected', by);
+    return res.json({ ok: true });
+  }
+  r.status = 'processing'; // 두 명이 동시에 눌러도 한 번만 처리된다
+  try {
+    let blocked = '';
+    if (await hasActiveUsage(r.phone)) blocked = '이미 다른 시설을 이용 중입니다';
+    else if (await boothInUse(r.booth)) blocked = '이미 이용 중인 부스입니다';
+    if (blocked) {
+      closeRequest(r, 'rejected', by, blocked);
+      return res.status(409).json({ error: blocked + ' (신청이 취소되었습니다)' });
+    }
+    const { error } = await supabase.from('records').insert({
+      date: todayStr(), time: nowStr(), name: r.name, phone: r.phone, facility: KARAOKE, booth: r.booth,
+      game: '-', active: true, grade: r.grade, gender: r.gender, headcount: r.headcount,
+    });
+    if (error) throw new Error(error.message);
+  } catch (e) {
+    r.status = 'pending'; // 저장하지 못했으면 다시 누를 수 있게 되돌린다
+    return res.status(500).json({ error: '저장하지 못했습니다. 다시 눌러주세요' });
+  }
+  closeRequest(r, 'approved', by);
+  console.log(`[노래방 승인] ${r.booth}`);
+  await refreshAndBroadcast().catch(e => console.error(e.message));
+  res.json({ ok: true });
+});
+
+// ===================== 휴대폰 알림 (Web Push) =====================
+// 내용 없는 신호만 보내고, 알림 문구는 휴대폰이 서버에서 직접 읽는다. (이용자 정보가 구글·애플 알림 서버를 거치지 않는다)
+const PUSH_HOSTS = /^(fcm\.googleapis\.com|([a-z0-9-]+\.)*push\.apple\.com|([a-z0-9-]+\.)*push\.services\.mozilla\.com|([a-z0-9-]+\.)*notify\.windows\.com)$/;
+function pushUrl(endpoint) {
+  try {
+    const u = new URL(endpoint);
+    return u.protocol === 'https:' && !u.port && PUSH_HOSTS.test(u.hostname) ? u : null;
+  } catch (e) { return null; }
+}
+function vapidHeader(url) {
+  const enc = o => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const body = enc({ typ: 'JWT', alg: 'ES256' }) + '.' + enc({
+    aud: url.origin, exp: Math.floor(Date.now() / 1000) + 6 * 3600, sub: 'https://gwycc-production.up.railway.app',
+  });
+  const key = crypto.createPrivateKey({ key: vapid.privateJwk, format: 'jwk' });
+  const sig = crypto.sign('sha256', Buffer.from(body), { key, dsaEncoding: 'ieee-p1363' }).toString('base64url');
+  return `vapid t=${body}.${sig}, k=${vapid.publicKey}`;
+}
+async function saveSubscription(device, subscription) {
+  const { error } = await supabase.from('staff_devices').update({ subscription }).eq('id', device.id);
+  if (error) throw new Error(error.message);
+  device.subscription = subscription;
+}
+async function pushTo(device) {
+  const endpoint = device.subscription && device.subscription.endpoint;
+  const url = pushUrl(endpoint);
+  if (!url) return false;
+  const r = await fetch(url, {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
+    headers: { TTL: String(REQUEST_TTL_MS / 1000), Urgency: 'high', Authorization: vapidHeader(url) },
+  });
+  if (r.ok) return true;
+  console.warn(`[알림 실패] ${url.hostname} ${r.status}`);
+  // 404/410: 휴대폰에서 알림을 끄거나 앱을 지운 경우
+  if ((r.status === 404 || r.status === 410) && device.subscription && device.subscription.endpoint === endpoint) await saveSubscription(device, null);
+  return false;
+}
+async function pushToStaff() {
+  if (!(await ensureStaffStore())) return;
+  await Promise.all([...staffDevices.values()].map(d => pushTo(d).catch(e => console.warn('[알림 실패]', e.message))));
+}
+app.post('/api/staff/subscribe', requireDevice, async (req, res) => {
+  const endpoint = (req.body || {}).endpoint;
+  if (typeof endpoint !== 'string' || endpoint.length > 1000 || !pushUrl(endpoint)) return res.status(400).json({ error: '지원하지 않는 브라우저입니다' });
+  try {
+    // 같은 휴대폰을 다시 등록했으면 알림이 두 번 가지 않게 예전 것을 지운다
+    for (const d of staffDevices.values()) {
+      if (d !== req.device && d.subscription && d.subscription.endpoint === endpoint) await saveSubscription(d, null);
+    }
+    await saveSubscription(req.device, { endpoint });
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/api/staff/test', rateLimit(), requireDevice, async (req, res) => {
+  try {
+    if (await pushTo(req.device)) return res.json({ ok: true });
+  } catch (e) { console.warn('[시험 알림 실패]', e.message); }
+  res.status(502).json({ error: '알림을 보내지 못했습니다. [알림 받기]를 다시 눌러주세요' });
+});
 
 // ===================== API: 포켓볼 대기 =====================
 app.post('/api/pool/queue', rateLimit(), async (req, res) => {
@@ -841,5 +1133,6 @@ app.listen(PORT, '0.0.0.0', async () => {
   console.log('  [v3.2] /api/records?date= 엔드포인트 추가 (전체 날짜 조회)');
   console.log('========================================');
   await restoreTimers();
+  await ensureStaffStore();
   console.log('  [DB] Supabase 연결 완료');
 });

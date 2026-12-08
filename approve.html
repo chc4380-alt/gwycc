@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>들락날락 승인</title>
+<meta name="theme-color" content="#1a6b3c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="들락날락 승인">
+<link rel="manifest" href="/approve.webmanifest">
+<link rel="icon" href="/approve-icon.png">
+<link rel="apple-touch-icon" href="/approve-icon.png">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,'Noto Sans KR','Malgun Gothic',sans-serif;background:#f0f4f0;color:#111827;min-height:100vh;line-height:1.5;word-break:keep-all;}
+header{background:#1a6b3c;color:#fff;padding:calc(14px + env(safe-area-inset-top)) 18px 14px;display:flex;justify-content:space-between;align-items:center;gap:10px;}
+h1{font-size:18px;}
+#who{font-size:13px;opacity:.9;text-align:right;}
+main{max-width:520px;margin:0 auto;padding:16px 14px calc(30px + env(safe-area-inset-bottom));}
+.card{background:#fff;border-radius:14px;padding:18px;margin-bottom:12px;box-shadow:0 2px 12px rgba(0,0,0,.07);}
+.card h2{font-size:16px;margin-bottom:8px;}
+.card p,.card li{font-size:14px;color:#374151;}
+.card ol{padding-left:20px;margin-top:6px;}
+.req{border:2px solid #7c3aed;}
+.booth{font-size:22px;font-weight:800;}
+.meta{font-size:15px;color:#374151;margin:4px 0 14px;}
+.row{display:flex;gap:10px;}
+button{font:inherit;font-weight:700;border:none;border-radius:10px;padding:14px;min-height:50px;width:100%;font-size:16px;color:#fff;background:#1a6b3c;cursor:pointer;}
+button:disabled{opacity:.5;}
+button.no{background:#fff;color:#b91c1c;border:2px solid #fca5a5;}
+button.sub{background:#e5e7eb;color:#111827;font-size:14px;margin-top:8px;}
+input{font:inherit;font-size:24px;letter-spacing:4px;text-align:center;width:100%;padding:12px;border:2px solid #d1d5db;border-radius:10px;margin:12px 0;}
+.done{font-size:14px;padding:10px 0;border-bottom:1px solid #e5e7eb;}
+.done:last-child{border:none;}
+.msg{min-height:22px;font-size:14px;font-weight:600;color:#b91c1c;margin-top:8px;}
+.msg.ok{color:#1a6b3c;}
+.empty{text-align:center;color:#6b7280;padding:34px 10px;font-size:15px;}
+[hidden]{display:none!important;}
+</style>
+</head>
+<body>
+<header><h1>🎤 노래방 승인</h1><div id="who"></div></header>
+<main>
+  <section class="card" id="box-ios" hidden>
+    <h2>먼저 홈 화면에 추가해 주세요</h2>
+    <p>아이폰은 홈 화면에 추가해야 알림을 받을 수 있습니다. (iOS 16.4 이상)</p>
+    <ol>
+      <li>사파리에서 이 화면을 엽니다.</li>
+      <li><b>공유</b> 버튼(네모에 위쪽 화살표)을 누릅니다.</li>
+      <li><b>홈 화면에 추가</b>를 누릅니다.</li>
+      <li>홈 화면에 생긴 <b>들락날락 승인</b>을 엽니다.</li>
+    </ol>
+  </section>
+
+  <section class="card" id="box-enroll" hidden>
+    <h2>휴대폰 등록</h2>
+    <p>관리자 화면의 <b>코인노래방</b> 메뉴에서 만든 등록번호 8자리를 입력해 주세요.</p>
+    <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="9" placeholder="00000000" aria-label="등록번호">
+    <button id="btn-enroll">등록하기</button>
+    <div class="msg" id="enroll-msg" role="alert"></div>
+  </section>
+
+  <div id="box-main" hidden>
+    <section class="card" id="box-push">
+      <h2 id="push-title">알림</h2>
+      <p id="push-text"></p>
+      <button id="btn-push" style="margin-top:12px;">🔔 알림 받기</button>
+      <button class="sub" id="btn-test" hidden>시험 알림 보내기</button>
+      <div class="msg" id="push-msg" role="status"></div>
+    </section>
+    <div class="msg" id="main-msg" role="alert"></div>
+    <div id="pending"></div>
+    <section class="card" id="box-done" hidden><h2>방금 처리된 신청</h2><div id="done"></div></section>
+  </div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const KEY='deulak-staff-token';
+let token=localStorage.getItem(KEY)||'',me=null,busy=false,swReg=null;
+const isIOS=/iPhone|iPad|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+const standalone=navigator.standalone===true||matchMedia('(display-mode: standalone)').matches;
+const pushable='serviceWorker' in navigator&&'PushManager' in window&&'Notification' in window;
+
+async function call(path,body){
+  const r=await fetch(path,{method:body?'POST':'GET',cache:'no-store',headers:{'Content-Type':'application/json','x-staff-token':token},body:body&&JSON.stringify(body)});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok){const e=new Error(d.error||'서버 오류가 났습니다');e.status=r.status;throw e;}
+  return d;
+}
+function say(id,text,ok){const el=$(id);el.textContent=text||'';el.className='msg'+(ok?' ok':'');}
+const errText=e=>e.status?e.message:'인터넷 연결을 확인해 주세요';
+
+function showEnroll(text){
+  me=null;$('who').textContent='';$('box-main').hidden=true;
+  const needHome=isIOS&&!standalone; // 홈 화면 앱은 사파리와 저장 공간이 달라, 반드시 앱 안에서 등록해야 한다
+  $('box-ios').hidden=!needHome;$('box-enroll').hidden=needHome;
+  say('enroll-msg',text);
+}
+async function start(){
+  if(!token){showEnroll();return;}
+  $('box-main').hidden=false;$('box-enroll').hidden=$('box-ios').hidden=true;
+  try{
+    me=await call('/api/staff/me');
+    $('who').textContent=me.name+' 선생님';
+    say('main-msg');
+    await setupPush();
+    refresh();
+  }catch(e){
+    if(e.status===401){localStorage.removeItem(KEY);token='';showEnroll('연결이 해제된 휴대폰입니다. 다시 등록해 주세요');}
+    else say('main-msg',errText(e));
+  }
+}
+$('btn-enroll').onclick=async()=>{
+  const b=$('btn-enroll');b.disabled=true;say('enroll-msg');
+  try{
+    const d=await call('/api/staff/enroll',{code:$('code').value});
+    token=d.token;localStorage.setItem(KEY,token);$('code').value='';
+    await start();
+  }catch(e){say('enroll-msg',errText(e));}
+  b.disabled=false;
+};
+$('code').onkeydown=e=>{if(e.key==='Enter')$('btn-enroll').click();};
+
+// ---------- 알림 ----------
+const keyBytes=s=>Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')+'='.repeat((4-s.length%4)%4)),c=>c.charCodeAt(0));
+function showPush(on){
+  $('push-title').textContent=on?'🔔 알림이 켜져 있습니다':'🔕 알림이 꺼져 있습니다';
+  $('push-text').textContent=on?'신청이 들어오면 이 휴대폰으로 알림이 옵니다. 무음이나 방해금지 상태에서는 놓칠 수 있습니다.':'아래 버튼을 누르고 허용해 주세요.';
+  $('btn-push').hidden=on;$('btn-test').hidden=!on;
+}
+async function subscribe(){
+  const key=keyBytes(me.vapidKey);
+  let sub=await swReg.pushManager.getSubscription();
+  if(sub){
+    const old=new Uint8Array(sub.options.applicationServerKey||[]);
+    if(old.length!==key.length||old.some((v,i)=>v!==key[i])){await sub.unsubscribe();sub=null;}
+  }
+  if(!sub)sub=await swReg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});
+  await call('/api/staff/subscribe',{endpoint:sub.endpoint});
+  showPush(true);
+}
+async function setupPush(){
+  showPush(false);
+  if(!pushable){
+    $('btn-push').hidden=true;
+    $('push-text').textContent='이 브라우저는 알림을 지원하지 않습니다. 안드로이드는 크롬으로, 아이폰은 홈 화면에 추가한 앱으로 열어 주세요. 화면을 켜 두면 승인은 할 수 있습니다.';
+    return;
+  }
+  try{
+    await navigator.serviceWorker.register('/approve-sw.js',{scope:'/approve'});
+    swReg=await navigator.serviceWorker.ready;
+    if(Notification.permission==='granted')await subscribe();
+  }catch(e){showPush(false);say('push-msg','알림을 준비하지 못했습니다. [알림 받기]를 눌러 주세요');}
+}
+$('btn-push').onclick=async()=>{
+  const b=$('btn-push');b.disabled=true;say('push-msg');
+  try{
+    const p=await Notification.requestPermission();
+    if(p!=='granted')say('push-msg','알림이 차단되어 있습니다. 휴대폰 설정에서 이 앱(크롬)의 알림을 허용해 주세요');
+    else{await subscribe();say('push-msg','알림을 켰습니다. 시험 알림을 보내 보세요',true);}
+  }catch(e){say('push-msg',e.status?e.message:'알림을 켜지 못했습니다. 잠시 후 다시 눌러 주세요');}
+  b.disabled=false;
+};
+$('btn-test').onclick=async()=>{
+  const b=$('btn-test');b.disabled=true;say('push-msg');
+  try{await call('/api/staff/test',{});say('push-msg','보냈습니다. 몇 초 안에 알림이 와야 합니다',true);}
+  catch(e){if(e.status===502)showPush(false);say('push-msg',errText(e));}
+  b.disabled=false;
+};
+
+// ---------- 신청 목록 ----------
+const RESULT={approved:'✅ 승인',rejected:'❌ 거절',expired:'⏰ 시간 초과로 취소',cancelled:'↩️ 신청자가 취소'};
+function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text)e.textContent=text;return e;}
+let shown='';
+function render(list){
+  const sig=JSON.stringify(list);if(sig===shown)return;shown=sig; // 바뀐 게 없으면 다시 그리지 않아 버튼이 눌리는 중에 사라지지 않는다
+  const wait=list.filter(r=>r.status==='pending'),done=list.filter(r=>r.status!=='pending');
+  const p=$('pending');p.replaceChildren();
+  if(!wait.length)p.append(el('div','empty','기다리는 신청이 없습니다'));
+  wait.forEach(r=>{
+    const c=el('section','card req');
+    c.append(el('div','booth',r.booth),el('div','meta',`${r.name} · ${r.headcount}명 · ${r.gender} · ${r.grade} · ${r.time} 신청`));
+    const row=el('div','row'),no=el('button','no','거절'),ok=el('button','','승인');
+    no.onclick=()=>{if(confirm(r.booth+' 신청을 거절할까요?'))decide(r,false,row);};
+    ok.onclick=()=>decide(r,true,row);
+    row.append(no,ok);c.append(row);p.append(c);
+  });
+  $('box-done').hidden=!done.length;
+  $('done').replaceChildren(...done.reverse().map(r=>el('div','done',`${r.booth} ${r.name} — ${RESULT[r.status]||r.status}${r.by?' ('+r.by+')':''}${r.reason?' · '+r.reason:''}`)));
+}
+async function decide(r,approve,row){
+  row.querySelectorAll('button').forEach(b=>b.disabled=true);
+  try{await call('/api/staff/decide',{id:r.id,approve});say('main-msg',approve?r.booth+' 승인했습니다. 카운터에서 마이크를 전달해 주세요':r.booth+' 거절했습니다',true);}
+  catch(e){say('main-msg',errText(e));}
+  shown='';refresh();
+}
+let offline=false;
+async function refresh(){
+  if(!me||busy)return;busy=true;
+  try{render((await call('/api/staff/requests')).requests);if(offline){offline=false;say('main-msg');}}
+  catch(e){if(e.status===401)start();else{offline=true;say('main-msg',errText(e));}}
+  busy=false;
+}
+setInterval(()=>{if(document.hidden)return;if(token&&!me)start();else refresh();},4000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});
+start();
+</script>
+</body>
+</html>

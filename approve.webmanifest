@@ -1,0 +1,11 @@
+{
+  "name": "들락날락 승인",
+  "short_name": "들락날락 승인",
+  "id": "/approve.html",
+  "start_url": "/approve.html",
+  "scope": "/approve",
+  "display": "standalone",
+  "background_color": "#f0f4f0",
+  "theme_color": "#1a6b3c",
+  "icons": [{ "src": "/approve-icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }]
+}
