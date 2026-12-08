@@ -220,7 +220,7 @@ function maskName(name) {
   return c[0] + '*'.repeat(c.length - 2) + c[c.length - 1];
 }
 function publicRequest(r) {
-  return { id: r.id, booth: r.booth, name: maskName(r.name), headcount: r.headcount, time: r.time, status: r.status === 'processing' ? 'pending' : r.status, reason: r.reason };
+  return { id: r.id, booth: r.booth, name: maskName(r.name), headcount: r.headcount, time: r.time, status: r.status === 'processing' ? 'pending' : r.status, reason: r.reason, mics: KARAOKE_MICS[r.booth] || '' };
 }
 function publicState(state) {
   const queue = q => q.map(x => ({ id: x.id, name: maskName(x.name), time: x.time }));
@@ -615,11 +615,19 @@ app.post('/api/karaoke/queue-assign', requireAdmin, async (req, res) => {
   const { data: removed } = await supabase.from('karaoke_queue').delete().eq('id', next.id).select();
   if (!removed || removed.length === 0) return res.status(409).json({ error: '이미 배정 처리된 대기자입니다' });
   const t = nowStr();
-  await supabase.from('records').insert({
+  const { data: rec } = await supabase.from('records').insert({
     date: todayStr(), time: t, name: next.name, phone: next.phone,
-    facility: '코인노래방', booth, game: '-', active: true,
+    facility: '코인노래방', booth, game: micNote(booth, false), active: true,
     grade: next.grade || '-', gender: next.gender || '-', headcount: next.headcount || 1,
-  });
+  }).select().single();
+  // 대기하던 팀도 키오스크에서 이용 안내에 동의하도록 승인된 신청으로 올린다
+  if (rec) {
+    lastRequestId = Math.max(Date.now(), lastRequestId + 1);
+    karaokeRequests.push({
+      id: lastRequestId, name: rec.name, phone: rec.phone, booth, time: t, grade: rec.grade, gender: rec.gender, headcount: rec.headcount,
+      status: 'approved', by: '대기 배정', reason: '', expiresAt: 0, closedAt: Date.now(), recordId: rec.id,
+    });
+  }
   await refreshAndBroadcast('notify', { type: 'queue_assign', message: `🎤 대기자 ${next.name} → 코인노래방 ${booth} 배정 완료` });
   res.json({ ok: true });
 });
@@ -630,6 +638,7 @@ app.post('/api/karaoke/queue-remove', (req, res) => cancelQueue('karaoke_queue',
 // 신청은 최대 10분만 쓰이므로 메모리에만 둔다. (서버가 다시 시작되면 대기 중인 신청은 사라지고 다시 신청하면 된다)
 const KARAOKE = '코인노래방';
 const KARAOKE_BOOTHS = ['1번 부스', '2번 부스'];
+const KARAOKE_MICS = { '1번 부스': 'MIC 1, 2', '2번 부스': 'MIC 3, 4' };
 const REQUEST_TTL_MS = 10 * 60000;   // 응답이 없으면 자동 취소
 const REQUEST_SHOW_MS = 3 * 60000;   // 처리 결과를 화면에 보여주는 시간
 const karaokeRequests = [];          // getState가 이 배열을 그대로 참조하므로 새 배열로 바꾸지 말 것
@@ -643,7 +652,8 @@ function sweepRequests() {
   for (let i = karaokeRequests.length - 1; i >= 0; i--) {
     const r = karaokeRequests[i];
     if (r.status === 'pending' && now >= r.expiresAt) closeRequest(r, 'expired');
-    if (r.closedAt && now - r.closedAt > REQUEST_SHOW_MS) karaokeRequests.splice(i, 1);
+    // 승인됐지만 아직 동의하지 않았으면 동의 화면을 더 오래 남겨 둔다
+    if (r.closedAt && now - r.closedAt > (r.status === 'approved' ? REQUEST_TTL_MS : REQUEST_SHOW_MS)) karaokeRequests.splice(i, 1);
   }
 }
 setInterval(sweepRequests, 5000);
@@ -695,6 +705,22 @@ app.post('/api/karaoke/request-cancel', (req, res) => {
   if (!r || r.status !== 'pending') return res.status(409).json({ error: '이미 처리된 신청입니다' });
   if (!checkOwner(req, res, 'karaoke_request:' + r.id, r.phone)) return;
   closeRequest(r, 'cancelled');
+  res.json({ ok: true });
+});
+
+// 승인된 뒤 키오스크에서 이용 안내(마이크 커버, 분실·파손 책임)에 동의하면 이용기록부에 남긴다.
+// 기록은 승인할 때 이미 만들어지므로, 동의하지 않고 마이크를 가져가도 누구인지 남는다.
+const micNote = (booth, agreed) => `${KARAOKE_MICS[booth] || 'MIC'} ${agreed ? '동의함' : '동의 전'}`;
+app.post('/api/karaoke/agree', rateLimit(), async (req, res) => {
+  sweepRequests();
+  const r = karaokeRequests.find(x => x.id === Number((req.body || {}).id));
+  if (!r || !['approved', 'agreed'].includes(r.status)) return res.status(409).json({ error: '승인된 신청이 아닙니다. 선생님께 문의해 주세요' });
+  if (r.status === 'approved') {
+    const { error } = await supabase.from('records').update({ game: micNote(r.booth, true) }).eq('id', r.recordId);
+    if (error) return res.status(500).json({ error: '저장하지 못했습니다. 다시 눌러주세요' });
+    closeRequest(r, 'agreed', r.by);
+    invalidateCache();
+  }
   res.json({ ok: true });
 });
 
@@ -832,11 +858,12 @@ app.post('/api/staff/decide', requireStaff, async (req, res) => {
       closeRequest(r, 'rejected', by, blocked);
       return res.status(409).json({ error: blocked + ' (신청이 취소되었습니다)' });
     }
-    const { error } = await supabase.from('records').insert({
+    const { data, error } = await supabase.from('records').insert({
       date: todayStr(), time: nowStr(), name: r.name, phone: r.phone, facility: KARAOKE, booth: r.booth,
-      game: '-', active: true, grade: r.grade, gender: r.gender, headcount: r.headcount,
-    });
+      game: micNote(r.booth, false), active: true, grade: r.grade, gender: r.gender, headcount: r.headcount,
+    }).select().single();
     if (error) throw new Error(error.message);
+    r.recordId = data.id;
   } catch (e) {
     r.status = 'pending'; // 저장하지 못했으면 다시 누를 수 있게 되돌린다
     return res.status(500).json({ error: '저장하지 못했습니다. 다시 눌러주세요' });

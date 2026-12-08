@@ -169,7 +169,7 @@ $('btn-test').onclick=async()=>{
 };
 
 // ---------- 신청 목록 ----------
-const RESULT={approved:'✅ 승인',rejected:'❌ 거절',expired:'⏰ 시간 초과로 취소',cancelled:'↩️ 신청자가 취소'};
+const RESULT={approved:'✅ 승인 · 동의 전',agreed:'✅ 승인 · 이용자 동의함',rejected:'❌ 거절',expired:'⏰ 시간 초과로 취소',cancelled:'↩️ 신청자가 취소'};
 function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text)e.textContent=text;return e;}
 let shown='';
 function render(list){
@@ -190,7 +190,7 @@ function render(list){
 }
 async function decide(r,approve,row){
   row.querySelectorAll('button').forEach(b=>b.disabled=true);
-  try{await call('/api/staff/decide',{id:r.id,approve});say('main-msg',approve?r.booth+' 승인했습니다. 카운터에서 마이크를 전달해 주세요':r.booth+' 거절했습니다',true);}
+  try{await call('/api/staff/decide',{id:r.id,approve});say('main-msg',approve?r.booth+' 승인했습니다. 키오스크에서 동의하면 마이크 안내가 나옵니다':r.booth+' 거절했습니다',true);}
   catch(e){say('main-msg',errText(e));}
   shown='';refresh();
 }
