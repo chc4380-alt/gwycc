@@ -38,6 +38,13 @@ body{font-family:'Noto Sans KR',sans-serif;background:#f0f4f0;color:var(--txt);m
 .notice-title-row{display:flex;align-items:center;gap:6px;margin-bottom:2px;}
 .notice-badge{background:rgba(255,255,255,.25);font-size:10px;padding:1px 7px;border-radius:20px;font-weight:700;}
 
+/* 노래방 신청 상태 */
+.kr-req{display:flex;align-items:center;gap:10px;padding:11px 16px;font-size:14px;font-weight:700;color:#fff;background:var(--pur);border-bottom:1px solid rgba(255,255,255,.25);}
+.kr-req.approved{background:#15803d;}
+.kr-req.rejected,.kr-req.expired{background:#b91c1c;}
+.kr-req span{flex:1;}
+.kr-req button{background:rgba(255,255,255,.95);color:#5b21b6;border:none;border-radius:8px;padding:8px 12px;font-size:12px;font-weight:700;font-family:inherit;cursor:pointer;white-space:nowrap;}
+
 /* BODY */
 .body{padding:16px 14px 40px;}
 .sec-label{font-size:11px;font-weight:700;color:var(--txt2);letter-spacing:1.5px;text-transform:uppercase;margin-bottom:10px;padding-left:2px;}
@@ -217,6 +224,7 @@ hr.dv{border:none;border-top:1px solid var(--bd);margin:14px 0;}
 
   <!-- 공지사항 배너 -->
   <div class="notice-banner" id="notice-banner"></div>
+  <div id="kr-requests" role="status"></div>
 
   <div class="body">
     <div class="conn-row">
@@ -388,7 +396,7 @@ hr.dv{border:none;border-top:1px solid var(--bd);margin:14px 0;}
         <label class="fl">부스 선택 <span style="font-size:10px;color:var(--txt2)">(빈 자리만)</span></label>
         <div class="bchips" id="kr-booth-chips"></div>
       </div>
-      <button class="btn btn-p" onclick="submitKaraokeUse()">🎤 노래방 이용 등록</button>
+      <button class="btn btn-p" onclick="submitKaraokeUse()">🎤 노래방 이용 신청 (선생님 승인)</button>
       <button class="btn btn-a" onclick="submitKaraokeQueue()">⏳ 대기 등록하기</button>
       <button class="btn btn-gray" onclick="closeModal('ov-karaoke')">취소</button>
     </div>
@@ -745,6 +753,7 @@ function setConn(t,m){document.getElementById('conn-dot').className='conn-dot co
 function renderAll(){
   renderFacGrid();
   renderNoticeBanner();
+  renderKaraokeRequests();
   if(document.getElementById('ov-pc').classList.contains('open'))renderPCModal();
   if(document.getElementById('ov-karaoke').classList.contains('open'))renderKaraokeModal();
   if(document.getElementById('ov-pool').classList.contains('open'))renderPoolModal();
@@ -818,6 +827,7 @@ function countFree(f){
   if(!f.booths)return 99;
   const used=state.records.filter(r=>r.facility===f.name&&r.active).map(r=>r.booth);
   if(f.type==='karaoke'){
+    used.push(...krPendingBooths());
     // 코인노래방 개별 점검 고려
     return f.booths.filter((b,idx)=>{
       const insp=(state.facilityStatus['karaoke'+(idx+1)]||{}).inspection;
@@ -986,6 +996,27 @@ async function submitPCQueue(){
   catch(e){toast('서버 연결 오류');}
 }
 
+// ===================== 노래방 신청 상태 (선생님 승인) =====================
+function krPendingBooths(){return (state.karaokeRequests||[]).filter(r=>r.status==='pending').map(r=>r.booth);}
+function renderKaraokeRequests(){
+  const text={
+    pending:r=>`⏳ ${r.booth} ${r.name}님 — 선생님 승인을 기다리고 있어요`,
+    approved:r=>`✅ ${r.booth} ${r.name}님 승인! 카운터에서 선생님께 마이크를 받으세요`,
+    rejected:r=>`❌ ${r.booth} ${r.name}님 신청이 승인되지 않았어요. ${r.reason||'선생님께 문의해 주세요'}`,
+    expired:r=>`⏰ ${r.booth} ${r.name}님 — 선생님이 자리에 없어 취소됐어요. 다시 신청해 주세요`,
+  };
+  document.getElementById('kr-requests').innerHTML=(state.karaokeRequests||[]).filter(r=>text[r.status]).map(r=>
+    `<div class="kr-req ${r.status}"><span>${text[r.status](r)}</span>${r.status==='pending'?`<button onclick="cancelKaraokeRequest(${r.id})">신청 취소</button>`:''}</div>`).join('');
+}
+async function cancelKaraokeRequest(id){
+  const last4=askLast4('신청을 취소하려면');if(!last4)return;
+  try{
+    const r=await api('/api/karaoke/request-cancel',{id,last4});
+    toast(r.ok?'신청 취소 완료':'취소 실패: '+(r.error||'다시 시도해 주세요'));
+  }catch(e){toast('서버 연결 오류');}
+  fetchState();
+}
+
 // ===================== KARAOKE MODAL =====================
 function openKaraokeModal(){
   krSelBooth=null;
@@ -1005,11 +1036,13 @@ function openKaraokeModal(){
 function renderKaraokeModal(){
   // 부스 현황
   const statusEl=document.getElementById('karaoke-status');statusEl.innerHTML='';
-  const used=state.records.filter(r=>r.facility==='코인노래방'&&r.active).map(r=>r.booth);
+  const using=state.records.filter(r=>r.facility==='코인노래방'&&r.active).map(r=>r.booth);
+  const used=[...using,...krPendingBooths()];
+  if(used.includes(krSelBooth))krSelBooth=null;
   ['1번 부스','2번 부스'].forEach(b=>{
     const c=document.createElement('div');
     c.className='bchip'+(used.includes(b)?' occ':'');
-    c.textContent=b+(used.includes(b)?' (이용중)':' (빈자리)');
+    c.textContent=b+(using.includes(b)?' (이용중)':used.includes(b)?' (승인 대기)':' (빈자리)');
     c.style.cursor='default';
     statusEl.appendChild(c);
   });
@@ -1036,7 +1069,7 @@ function renderKaraokeModal(){
       g.appendChild(c);
     } else {
       any=true;
-      const c=document.createElement('div');c.className='bchip';c.textContent=b;
+      const c=document.createElement('div');c.className='bchip'+(krSelBooth===b?' sel':'');c.textContent=b;
       c.onclick=()=>{g.querySelectorAll('.bchip').forEach(x=>x.classList.remove('sel'));c.classList.add('sel');krSelBooth=b;};
       g.appendChild(c);
     }
@@ -1054,7 +1087,7 @@ async function submitKaraokeUse(){
   const grade=krGrade.school+' '+krGrade.num;
   const genderInfo=(krMaleCount>0&&krFemaleCount>0)?`혼성(남${krMaleCount}·여${krFemaleCount})`:(krMaleCount>0)?`남(${krMaleCount}명)`:`여(${krFemaleCount}명)`;
   const total=krMaleCount+krFemaleCount;
-  try{const r=await api('/api/register',{name,phone,facility:'코인노래방',booth:krSelBooth,game:'-',grade,gender:genderInfo,headcount:total});if(r.ok){closeModal('ov-karaoke');toast('✅ 코인노래방 '+krSelBooth+' 등록 완료! ('+total+'명)');}else toast('등록 실패: '+(r.error||'다시 시도해 주세요'));}
+  try{const r=await api('/api/karaoke/request',{name,phone,booth:krSelBooth,grade,gender:genderInfo,headcount:total});if(r.ok){closeModal('ov-karaoke');window.scrollTo(0,0);toast('🎤 신청했어요! 선생님 승인을 기다려 주세요');fetchState();}else toast('신청 실패: '+(r.error||'다시 시도해 주세요'));}
   catch(e){toast('서버 연결 오류');}
 }
 async function submitKaraokeQueue(){

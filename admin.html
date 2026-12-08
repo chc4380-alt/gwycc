@@ -244,6 +244,11 @@ hr.dv{border:none;border-top:1px solid var(--bd);margin:12px 0;}
 .pw-btn-off{background:#ef4444;color:white;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;font-family:'Noto Sans KR',sans-serif;transition:all .12s;}
 .pw-btn-off:hover{background:#dc2626;}
 .pw-btn-dis{background:#374151;color:#6b7280;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:not-allowed;font-family:'Noto Sans KR',sans-serif;}
+.kr-alert{background:var(--pur);color:#fff;border-radius:var(--r);padding:14px 16px;margin-bottom:14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;box-shadow:var(--sh);}
+.kr-alert-txt{flex:1;min-width:220px;font-size:14px;font-weight:700;}
+.kr-alert-txt small{display:block;font-size:11px;font-weight:500;opacity:.9;margin-top:2px;}
+.kr-alert .btn-sm{padding:9px 16px;font-size:13px;}
+.dev-code{font-size:30px;font-weight:900;letter-spacing:5px;color:var(--pur);font-variant-numeric:tabular-nums;}
 .power-legend{display:flex;gap:14px;font-size:11px;color:#9ca3af;margin-bottom:10px;align-items:center;}
 .legend-dot{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:4px;}
 </style>
@@ -300,6 +305,9 @@ hr.dv{border:none;border-top:1px solid var(--bd);margin:12px 0;}
       <div style="font-size:11px;color:var(--txt2);">실시간 동기화</div>
     </div>
     <div class="main-body">
+
+      <!-- 노래방 승인 요청: 어느 메뉴에 있어도 보인다 -->
+      <div id="kr-alerts" role="alert"></div>
 
       <!-- PC 관리 -->
       <div class="page active" id="page-pc">
@@ -379,6 +387,15 @@ hr.dv{border:none;border-top:1px solid var(--bd);margin:12px 0;}
         <div class="sec-card">
           <div class="sec-title">⏳ 코인노래방 대기 현황</div>
           <div id="adm-karaoke-queue"></div>
+        </div>
+        <div class="sec-card">
+          <div class="sec-title">📱 승인 알림을 받는 선생님 휴대폰</div>
+          <div class="fac-rows" id="dev-list" style="margin-bottom:12px;"></div>
+          <div style="display:flex;gap:7px;flex-wrap:wrap;">
+            <input id="dev-name" placeholder="선생님 이름" maxlength="20" autocomplete="off" onkeydown="if(event.key==='Enter')makeDeviceCode()" style="padding:8px 11px;border:1.5px solid var(--bd);border-radius:8px;font-size:13px;font-family:inherit;">
+            <button class="btn-sm bs-p" style="padding:8px 14px;font-size:12px;" onclick="makeDeviceCode()">등록번호 만들기</button>
+          </div>
+          <div id="dev-code" style="margin-top:12px;font-size:12px;line-height:1.8;"></div>
         </div>
       </div>
 
@@ -721,6 +738,7 @@ function renderAll(){
   renderPCAdmin();
   renderAdminQueue();
   renderAdmPCChips();
+  renderKaraokeAlerts();
   renderKaraokeAdmin();
   renderKaraokeQueue();
   renderFacility();
@@ -842,6 +860,62 @@ async function removePCQueue(id){
   toast('대기 취소');
 }
 
+// ===================== 노래방 승인 요청 =====================
+let krAlertSig='',audioCtx=null;
+function beep(){
+  try{
+    audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();
+    audioCtx.resume();
+    [0,0.25].forEach((d,i)=>{
+      const o=audioCtx.createOscillator(),g=audioCtx.createGain(),t=audioCtx.currentTime+d;
+      o.frequency.value=i?1175:880;g.gain.setValueAtTime(0.25,t);g.gain.exponentialRampToValueAtTime(0.001,t+0.22);
+      o.connect(g);g.connect(audioCtx.destination);o.start(t);o.stop(t+0.23);
+    });
+  }catch(e){}
+}
+function renderKaraokeAlerts(){
+  const list=(state.karaokeRequests||[]).filter(r=>r.status==='pending');
+  if(list.length)beep(); // 처리할 때까지 5초마다 울린다
+  const sig=list.map(r=>r.id).join();
+  if(sig===krAlertSig)return;krAlertSig=sig;
+  document.getElementById('kr-alerts').innerHTML=list.map(r=>`
+    <div class="kr-alert"><div class="kr-alert-txt">🎤 ${r.booth} 이용 신청 — ${r.name} ${r.headcount}명<small>${r.gender} · ${r.grade} · ${r.phone} · ${r.time} 신청 (10분 안에 처리하지 않으면 자동 취소)</small></div>
+    <button class="btn-sm bs-gray" onclick="decideKaraoke(${r.id},false,this)">거절</button><button class="btn-sm bs-g" onclick="decideKaraoke(${r.id},true,this)">승인</button></div>`).join('');
+}
+async function decideKaraoke(id,approve,btn){
+  if(!approve&&!confirm('이 신청을 거절하시겠습니까?'))return;
+  btn.parentNode.querySelectorAll('button').forEach(b=>b.disabled=true);
+  try{
+    const d=await api('/api/staff/decide',{id,approve});
+    toast(d.ok?(approve?'✅ 승인 완료! 마이크를 전달해 주세요':'거절했습니다'):'오류: '+(d.error||'알 수 없음'));
+  }catch(e){toast('서버 연결 오류');}
+  krAlertSig='';fetchState();
+}
+
+// ===================== 선생님 휴대폰 =====================
+async function loadDevices(){
+  const box=document.getElementById('dev-list');
+  const note=t=>{box.innerHTML='';const e=document.createElement('div');e.style.cssText='font-size:12px;color:var(--txt2);';e.textContent=t;box.appendChild(e);};
+  let d;
+  try{d=await(await adminFetch('/api/staff/devices')).json();}catch(e){note('불러오지 못했습니다');return;}
+  if(!d.ok){note('⚠️ 휴대폰 알림을 쓰려면 DB 준비가 필요합니다. 승인은 이 화면에서 할 수 있습니다. ('+(d.error||'')+')');return;}
+  if(!d.devices.length){note('등록된 휴대폰이 없습니다');return;}
+  box.innerHTML=d.devices.map(x=>`<div class="fr"><span class="fr-label">${x.name}</span><span class="fr-status ${x.push?'ok':'busy'}">${x.push?'🔔 알림 켜짐':'🔕 알림 꺼짐'}</span><span style="flex:1"></span><button class="btn-sm bs-r" onclick="removeDevice('${x.id}')">연결 끊기</button></div>`).join('');
+}
+async function makeDeviceCode(){
+  const inp=document.getElementById('dev-name'),name=inp.value.trim(),out=document.getElementById('dev-code');
+  if(!name){toast('선생님 이름을 입력해 주세요');return;}
+  let d;try{d=await api('/api/staff/code',{name});}catch(e){toast('서버 연결 오류');return;}
+  if(!d.ok){toast('오류: '+(d.error||'알 수 없음'));return;}
+  inp.value='';
+  out.innerHTML=`<div class="dev-code">${d.code}</div>1. 휴대폰에서 <b>${SERVER.replace(/^https?:\/\//,'')}/approve.html</b> 을 엽니다. (아이폰은 사파리, 안드로이드는 크롬)<br>2. 아이폰은 공유 → 홈 화면에 추가 → 새로 생긴 아이콘으로 엽니다.<br>3. 위 번호를 입력하고 [알림 받기]를 누릅니다. <b>10분 안에 한 번만</b> 쓸 수 있습니다.`;
+}
+async function removeDevice(id){
+  if(!confirm('이 휴대폰의 알림과 승인 권한을 끊으시겠습니까?'))return;
+  const r=await adminFetch('/api/staff/devices/'+id,{method:'DELETE'});
+  toast(r.ok?'연결을 끊었습니다':'오류가 났습니다');loadDevices();
+}
+
 // ===================== KARAOKE =====================
 function renderKaraokeAdmin(){
   const list=document.getElementById('adm-karaoke');list.innerHTML='';
@@ -849,12 +923,15 @@ function renderKaraokeAdmin(){
   ['1번 부스','2번 부스'].forEach((booth,idx)=>{
     const used=state.records.find(r=>r.facility==='코인노래방'&&r.booth===booth&&r.active);
     const insp=(state.facilityStatus?.['karaoke'+(idx+1)]||{}).inspection;
+    const asked=(state.karaokeRequests||[]).some(r=>r.booth===booth&&r.status==='pending');
     const row=document.createElement('div');row.className='fr';
     let statusHtml=`<span class="fr-label">${booth}</span>`;
     if(insp){
       statusHtml+=`<span class="fr-status" style="color:#b45309;">🔧 점검중</span>`;
     } else if(used){
       statusHtml+=`<span class="fr-status busy">● 이용중 (${used.name}${used.headcount>1?' '+used.headcount+'명':''})</span>`;
+    } else if(asked){
+      statusHtml+=`<span class="fr-status" style="color:var(--pur);">⏳ 승인 대기</span>`;
     } else {
       statusHtml+=`<span class="fr-status ok">✓ 비어있음</span>`;
     }
@@ -864,7 +941,7 @@ function renderKaraokeAdmin(){
       const b=document.createElement('button');b.className='btn-sm bs-r';b.textContent='이용종료';
       b.onclick=async()=>{await api('/api/end',{facility:'코인노래방',booth});toast(booth+' 종료');};
       row.appendChild(b);
-    } else if(!insp&&queue.length>0){
+    } else if(!insp&&!asked&&queue.length>0){
       // 빈 부스 + 대기자 있으면 배정 버튼
       const b=document.createElement('button');b.className='btn-sm bs-a';b.textContent='⏳ 대기배정';
       b.onclick=()=>assignKaraokeQueue(booth);
@@ -1378,6 +1455,7 @@ function goPage(id,btn){
   // 이용기록부 탭 진입 시 날짜 목록 + 데이터 로드
   if(id==='records'){populateDateFilter().then(()=>renderRecTable());}
   if(id==='stats'){loadStats();}
+  if(id==='karaoke'){loadDevices();}
 }
 
 // ===================== 통계 =====================
