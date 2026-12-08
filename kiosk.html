@@ -944,20 +944,21 @@ function renderPCQueue(){
   q.forEach((x,i)=>{
     const el=document.createElement('div');el.className='qi';
     const useBtn=(i===0&&freePC)?`<button onclick="useQueuePC()" style="background:#dcfce7;color:#16a34a;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;margin-right:4px;">✅ 사용하기</button>`:'';
-    el.innerHTML=`<div class="qr">${i+1}</div><div style="flex:1"><div class="qn">${x.name}</div><div class="qm">${x.phone}${x.grade?' · '+x.grade:''} · ${x.time}</div></div>${useBtn}<button onclick="cancelPCQueue(${x.id})" style="background:#fee2e2;color:#dc2626;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;">취소</button>`;
+    el.innerHTML=`<div class="qr">${i+1}</div><div style="flex:1"><div class="qn">${x.name}</div><div class="qm">${x.time}</div></div>${useBtn}<button onclick="cancelPCQueue(${x.id})" style="background:#fee2e2;color:#dc2626;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;">취소</button>`;
     d.appendChild(el);
   });
 }
 async function cancelPCQueue(id){
-  if(!confirm('대기를 취소하시겠습니까?'))return;
-  await api('/api/pc/queue-cancel',{id});
-  toast('대기 취소 완료');
+  const last4=askLast4('대기를 취소하려면');if(!last4)return;
+  const r=await api('/api/pc/queue-cancel',{id,last4});
+  if(r.ok){toast('대기 취소 완료');fetchState();}
+  else toast('취소 실패: '+(r.error||'다시 시도해 주세요'));
 }
 async function useQueuePC(){
   const freePC=getFirstFreePC();
   if(!freePC){toast('현재 빈 PC가 없습니다');return;}
-  if(!confirm(freePC+'번 PC를 사용하시겠습니까?'))return;
-  const r=await api('/api/pc/queue-assign',{pcKey:freePC});
+  const last4=askLast4(freePC+'를 사용하려면');if(!last4)return;
+  const r=await api('/api/pc/queue-assign',{pcKey:freePC,last4});
   if(r.ok){toast('✅ '+(r.name?r.name+'님 ':'')+freePC+' 이용 시작!');renderPCModal();}
   else toast('배정 실패: '+(r.error||'다시 시도해 주세요'));
 }
@@ -1019,7 +1020,7 @@ function renderKaraokeModal(){
     d.innerHTML='';
     q.forEach((x,i)=>{
       const el=document.createElement('div');el.className='qi';
-      el.innerHTML=`<div class="qr">${i+1}</div><div style="flex:1"><div class="qn">${x.name}</div><div class="qm">${x.phone} · ${x.time}</div></div><button onclick="cancelKaraokeQueue(${x.id})" style="background:#fee2e2;color:#dc2626;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;">취소</button>`;
+      el.innerHTML=`<div class="qr">${i+1}</div><div style="flex:1"><div class="qn">${x.name}</div><div class="qm">${x.time}</div></div><button onclick="cancelKaraokeQueue(${x.id})" style="background:#fee2e2;color:#dc2626;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;">취소</button>`;
       d.appendChild(el);
     });
   }
@@ -1081,9 +1082,10 @@ async function submitKaraokeQueue(){
 }
 
 async function cancelKaraokeQueue(id){
-  if(!confirm('대기를 취소하시겠습니까?'))return;
-  await api('/api/karaoke/queue-remove',{id});
-  toast('대기 취소 완료');
+  const last4=askLast4('대기를 취소하려면');if(!last4)return;
+  const r=await api('/api/karaoke/queue-remove',{id,last4});
+  if(r.ok){toast('대기 취소 완료');fetchState();}
+  else toast('취소 실패: '+(r.error||'다시 시도해 주세요'));
 }
 
 // ===================== 포켓볼 MODAL =====================
@@ -1117,7 +1119,7 @@ function renderPoolModal(){
     d.innerHTML='';
     q.forEach((x,i)=>{
       const el=document.createElement('div');el.className='qi';
-      el.innerHTML=`<div class="qr">${i+1}</div><div style="flex:1"><div class="qn">${x.name}</div><div class="qm">${x.phone} · ${x.time}</div></div><button onclick="cancelPoolQueue(${x.id})" style="background:#fee2e2;color:#dc2626;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;">취소</button>`;
+      el.innerHTML=`<div class="qr">${i+1}</div><div style="flex:1"><div class="qn">${x.name}</div><div class="qm">${x.time}</div></div><button onclick="cancelPoolQueue(${x.id})" style="background:#fee2e2;color:#dc2626;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;">취소</button>`;
       d.appendChild(el);
     });
   }
@@ -1174,9 +1176,10 @@ async function submitPoolQueue(){
   }catch(e){toast('서버 연결 오류');}
 }
 async function cancelPoolQueue(id){
-  if(!confirm('대기를 취소하시겠습니까?'))return;
-  await api('/api/pool/queue-remove',{id});
-  toast('대기 취소 완료');
+  const last4=askLast4('대기를 취소하려면');if(!last4)return;
+  const r=await api('/api/pool/queue-remove',{id,last4});
+  if(r.ok){toast('대기 취소 완료');fetchState();}
+  else toast('취소 실패: '+(r.error||'다시 시도해 주세요'));
 }
 
 // ===================== RECORDS =====================
@@ -1371,6 +1374,13 @@ async function checkPw(){
 async function api(path,body){
   const r=await fetch(SERVER+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   return r.json();
+}
+// 본인 확인용 연락처 뒤 4자리 입력 (취소하거나 형식이 틀리면 null)
+function askLast4(why){
+  const v=prompt(why+' 등록한 연락처 뒤 4자리를 입력해 주세요');
+  if(v===null)return null;
+  if(!/^\d{4}$/.test(v.trim())){toast('숫자 4자리를 입력해 주세요');return null;}
+  return v.trim();
 }
 function openModal(id){
   document.getElementById(id).classList.add('open');

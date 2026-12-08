@@ -9,6 +9,7 @@
  * - admin.html의 이용기록부 탭에서 날짜 선택 시 /api/records 호출
  */
 
+const crypto = require('crypto');
 const express = require('express');
 const { createClient } = require('@supabase/supabase-js');
 const app = express();
@@ -21,10 +22,13 @@ const supabase = createClient(
 
 app.set('trust proxy', 1);
 app.use(express.json());
-app.use(express.static(__dirname));
+// 화면 파일(*.html)만 공개한다. 폴더 전체를 공개하면 server.js 같은 소스까지 내려받을 수 있다.
+app.get(/^\/([a-z]+\.html)$/, (req, res) => {
+  res.sendFile(req.params[0], { root: __dirname }, err => { if (err && !res.headersSent) res.sendStatus(404); });
+});
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
-  res.header('Access-Control-Allow-Headers', 'Content-Type, x-admin-pw');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, x-admin-token');
   res.header('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
   if (req.method === 'OPTIONS') return res.sendStatus(200);
   next();
@@ -35,24 +39,90 @@ let sseClients = [];
 
 // ===================== 관리자 인증 =====================
 // ⚠️ 배포 환경(Railway 등)에 ADMIN_PW 환경변수를 반드시 설정하세요.
-// 설정하지 않으면 기존 기본값('2230')으로 동작하되 콘솔에 경고를 출력합니다.
-const ADMIN_PW = process.env.ADMIN_PW || '2230';
-if (!process.env.ADMIN_PW) {
-  console.warn('[경고] ADMIN_PW 환경변수가 설정되지 않아 기본 비밀번호를 사용합니다. 배포 환경에서는 반드시 설정하세요.');
+// 기본 비밀번호는 없습니다. 설정하지 않으면 키오스크는 동작하지만 관리자 로그인이 막힙니다.
+const ADMIN_PW = process.env.ADMIN_PW || '';
+if (!ADMIN_PW) {
+  console.warn('[경고] ADMIN_PW 환경변수가 설정되지 않아 관리자 로그인을 사용할 수 없습니다.');
 }
+
+// 실패 횟수 제한: 같은 대상에 대해 10분 동안 max회 틀리면 잠근다
+const FAIL_WINDOW_MS = 10 * 60000;
+const failures = new Map();
+function isLocked(key, max) {
+  const f = failures.get(key);
+  return !!f && Date.now() - f.start <= FAIL_WINDOW_MS && f.count >= max;
+}
+function noteFailure(key) {
+  const f = failures.get(key);
+  if (!f || Date.now() - f.start > FAIL_WINDOW_MS) failures.set(key, { start: Date.now(), count: 1 });
+  else f.count++;
+}
+setInterval(() => {
+  for (const [key, f] of failures) if (Date.now() - f.start > FAIL_WINDOW_MS) failures.delete(key);
+}, FAIL_WINDOW_MS);
+
+// 비밀번호는 로그인할 때만 확인하고, 이후 요청은 12시간짜리 서명 토큰으로 인증한다.
+// (로그인이 잠겨도 이미 로그인한 관리자는 계속 사용할 수 있다)
+const ADMIN_TOKEN_MS = 12 * 60 * 60000;
+function safeEqual(a, b) {
+  const h = v => crypto.createHash('sha256').update(String(v)).digest();
+  return crypto.timingSafeEqual(h(a), h(b));
+}
+function signToken(exp) {
+  return crypto.createHmac('sha256', ADMIN_PW).update('admin:' + exp).digest('hex');
+}
+function isValidToken(token) {
+  if (!ADMIN_PW) return false;
+  const [exp, sig] = String(token).split('.');
+  return Number(exp) > Date.now() && safeEqual(sig, signToken(exp));
+}
+app.use((req, res, next) => {
+  const token = req.headers['x-admin-token'];
+  if (token && !isValidToken(token)) return res.status(401).json({ error: '관리자 로그인이 만료되었습니다' });
+  req.isAdmin = !!token;
+  next();
+});
 function requireAdmin(req, res, next) {
-  const pw = req.headers['x-admin-pw'];
-  if (pw !== ADMIN_PW) return res.status(401).json({ error: '관리자 인증 필요' });
+  if (!req.isAdmin) return res.status(401).json({ error: '관리자 인증 필요' });
   next();
 }
 app.post('/api/admin/verify', (req, res) => {
+  if (!ADMIN_PW) return res.status(503).json({ ok: false, error: '서버에 관리자 비밀번호(ADMIN_PW)가 설정되지 않았습니다' });
+  const key = 'login:' + req.ip;
+  if (isLocked(key, 10)) return res.status(429).json({ ok: false, error: '여러 번 틀려 잠겼습니다. 10분 후 다시 시도해주세요' });
   const { pw } = req.body || {};
-  res.json({ ok: pw === ADMIN_PW });
+  if (typeof pw !== 'string' || !safeEqual(pw, ADMIN_PW)) {
+    noteFailure(key);
+    return res.json({ ok: false });
+  }
+  failures.delete(key);
+  const exp = Date.now() + ADMIN_TOKEN_MS;
+  res.json({ ok: true, token: exp + '.' + signToken(exp) });
 });
+
+// ===================== 본인 확인 (반납/대기 취소) =====================
+// 관리자이거나, 등록한 연락처 뒤 4자리를 아는 사람만 통과. 통과하지 못하면 응답까지 보내고 false를 돌려준다.
+function checkOwner(req, res, key, phone) {
+  if (req.isAdmin) return true;
+  if (isLocked(key, 5)) {
+    res.status(429).json({ error: '여러 번 틀려 잠겼습니다. 직원에게 문의해주세요' });
+    return false;
+  }
+  const code = String((req.body || {}).last4 || '');
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (/^\d{4}$/.test(code) && digits.length >= 4 && digits.endsWith(code)) {
+    failures.delete(key);
+    return true;
+  }
+  noteFailure(key);
+  res.status(403).json({ error: '연락처 뒤 4자리가 일치하지 않습니다' });
+  return false;
+}
 
 // ===================== 입력 정제 (XSS/데이터 오염 방지) =====================
 function sanitizeText(v, maxLen = 60) {
-  if (typeof v !== 'string') return v;
+  if (v == null) return v;
+  if (typeof v !== 'string') return ''; // 배열/객체로 보내 정제를 우회하는 것 방지
   return v.replace(/[<>&"']/g, '').trim().slice(0, maxLen);
 }
 
@@ -138,6 +208,30 @@ async function getState(forceRefresh = false) {
   return result;
 }
 
+// 로그인하지 않은 화면(키오스크/반납)에 내보내는 상태: 이용 중인 기록만, 이름은 가리고 연락처·학년·성별은 제외
+function maskName(name) {
+  const c = Array.from(name || '');
+  if (c.length <= 1) return c.join('');
+  if (c.length === 2) return c[0] + '*';
+  return c[0] + '*'.repeat(c.length - 2) + c[c.length - 1];
+}
+function publicState(state) {
+  const queue = q => q.map(x => ({ id: x.id, name: maskName(x.name), time: x.time }));
+  const pcStatus = {};
+  Object.entries(state.pcStatus).forEach(([k, s]) => {
+    pcStatus[k] = { free: s.free, user: maskName(s.user), time: s.time, endTime: s.endTime, endMs: s.endMs };
+  });
+  return {
+    records: state.records.filter(r => r.active).map(r => ({
+      id: r.id, date: r.date, time: r.time, name: maskName(r.name),
+      facility: r.facility, booth: r.booth, active: r.active, headcount: r.headcount,
+    })),
+    pcStatus,
+    pcQueue: queue(state.pcQueue), karaokeQueue: queue(state.karaokeQueue), poolQueue: queue(state.poolQueue),
+    notices: state.notices, facilityStatus: state.facilityStatus, pcPowerStatus: state.pcPowerStatus,
+  };
+}
+
 function invalidateCache() {
   stateCache = null;
   stateCacheTime = 0;
@@ -152,8 +246,9 @@ function formatPhone(phone) {
 }
 
 // ===================== 중복 등록 방지 / PC 일일 이용 제한 =====================
+// 오늘 기록만 본다. 지난 날짜에 반납하지 않은 기록 때문에 등록이 막히면 안 된다.
 async function hasActiveUsage(phone) {
-  const { data } = await supabase.from('records').select('id').eq('phone', phone).eq('active', true).limit(1);
+  const { data } = await supabase.from('records').select('id').eq('phone', phone).eq('date', todayStr()).eq('active', true).limit(1);
   return !!(data && data.length);
 }
 const PC_DAILY_LIMIT = 3;
@@ -171,7 +266,9 @@ function todayStr() {
 }
 
 // ===================== SSE =====================
+// /events는 로그인 없이 연결되므로 이름이 들어간 알림 문구는 내보내지 않는다
 function broadcast(eventName, data) {
+  if (eventName === 'notify') data = { type: data.type, pcKey: data.pcKey, auto: data.auto };
   const msg = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
   sseClients = sseClients.filter(c => { try { c.write(msg); return true; } catch(e) { return false; } });
 }
@@ -195,7 +292,7 @@ app.get('/events', async (req, res) => {
   res._clientIp = clientIp;
 
   try {
-    const state = await getState();
+    const state = publicState(await getState());
     res.write(`event: init\ndata: ${JSON.stringify(state)}\n\n`);
   } catch(e) { console.error('SSE init error:', e); }
 
@@ -214,7 +311,7 @@ app.get('/events', async (req, res) => {
 async function refreshAndBroadcast(eventName, extraData) {
   invalidateCache();
   const state = await getState(true);
-  broadcast('update', state);
+  broadcast('update', publicState(state));
   if (eventName && extraData) {
     broadcast(eventName, extraData);
   }
@@ -223,7 +320,11 @@ async function refreshAndBroadcast(eventName, extraData) {
 
 // ===================== API: 상태 (실시간/오늘) =====================
 app.get('/api/state', async (req, res) => {
-  try { res.json(await getState()); } catch(e) { res.status(500).json({ error: e.message }); }
+  res.header('Cache-Control', 'no-store');
+  try {
+    const state = await getState();
+    res.json(req.isAdmin ? state : publicState(state));
+  } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
 // ===================== Supabase 페이지 조회 =====================
@@ -372,8 +473,11 @@ app.post('/api/pc/start', rateLimit(), async (req, res) => {
   grade = sanitizeText(grade, 20);
   gender = sanitizeText(gender, 20);
   if (!name || !phone) return res.status(400).json({ error: '필수 항목 누락' });
-  if (await hasActiveUsage(phone)) return res.status(409).json({ error: '이미 다른 시설을 이용 중입니다' });
-  if ((await pcUsesToday(phone)) >= PC_DAILY_LIMIT) return res.status(403).json({ error: `오늘 PC 이용 횟수(${PC_DAILY_LIMIT}회)를 모두 사용하셨습니다` });
+  // 관리자가 연락처 없이 시작하면 모두 '-'로 저장되어 서로 같은 사람으로 보이므로 중복/횟수 확인을 건너뛴다
+  if (!(req.isAdmin && !/\d/.test(phone))) {
+    if (await hasActiveUsage(phone)) return res.status(409).json({ error: '이미 다른 시설을 이용 중입니다' });
+    if ((await pcUsesToday(phone)) >= PC_DAILY_LIMIT) return res.status(403).json({ error: `오늘 PC 이용 횟수(${PC_DAILY_LIMIT}회)를 모두 사용하셨습니다` });
+  }
   const t = nowStr(); const endMs = Date.now() + 60 * 60 * 1000;
   const endTimeStr = new Date(endMs).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', timeZone: KR_TZ, hour12: false });
   // free===true 조건을 걸어 원자적으로 선점 (동시 요청 시 중복 배정 방지)
@@ -394,7 +498,13 @@ app.post('/api/pc/start', rateLimit(), async (req, res) => {
 // ===================== API: PC 종료 =====================
 app.post('/api/pc/end', async (req, res) => {
   const { pcKey } = req.body;
-  if (!pcKey) return res.status(400).json({ error: 'pcKey 필요' });
+  if (!PC_CONFIG[pcKey]) return res.status(400).json({ error: '잘못된 PC' });
+  if (!req.isAdmin) {
+    const { data } = await supabase.from('pc_status').select('free, phone').eq('pc_key', pcKey).limit(1);
+    const pc = data && data[0];
+    if (!pc || pc.free) return res.status(409).json({ error: '이용 중인 PC가 아닙니다' });
+    if (!checkOwner(req, res, 'pc:' + pcKey, pc.phone)) return;
+  }
   await endPC(pcKey, false);
   res.json({ ok: true });
 });
@@ -413,13 +523,17 @@ app.post('/api/pc/queue', rateLimit(), async (req, res) => {
 });
 
 // ===================== API: PC 대기 취소 =====================
-app.post('/api/pc/queue-cancel', async (req, res) => {
-  const { id } = req.body;
-  if (!id) return res.status(400).json({ error: 'id 필요' });
-  await supabase.from('pc_queue').delete().eq('id', id);
+async function cancelQueue(table, req, res) {
+  const id = Number(req.body.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'id 필요' });
+  const { data } = await supabase.from(table).select('id, phone').eq('id', id).limit(1);
+  if (!data || !data.length) return res.status(404).json({ error: '이미 취소되었거나 배정된 대기입니다' });
+  if (!checkOwner(req, res, table + ':' + id, data[0].phone)) return;
+  await supabase.from(table).delete().eq('id', id);
   await refreshAndBroadcast();
   res.json({ ok: true });
-});
+}
+app.post('/api/pc/queue-cancel', (req, res) => cancelQueue('pc_queue', req, res));
 
 // ===================== API: PC 대기 → 빈자리 자동배정 =====================
 app.post('/api/pc/queue-assign', async (req, res) => {
@@ -439,6 +553,7 @@ app.post('/api/pc/queue-assign', async (req, res) => {
       skipped.push(candidate.name);
       continue;
     }
+    if (!checkOwner(req, res, 'pc_queue:' + candidate.id, candidate.phone)) return;
     // PC를 먼저 free===true 조건으로 선점하고, 그다음 대기열에서 뺀다.
     // (PC 선점에 실패해도 대기자가 대기열에서 사라지지 않도록)
     const { data: claimed, error: claimErr } = await supabase.from('pc_status')
@@ -457,7 +572,7 @@ app.post('/api/pc/queue-assign', async (req, res) => {
   }
   if (!next) {
     await refreshAndBroadcast();
-    return res.status(400).json({ error: `배정 가능한 대기자 없음${skipped.length ? ` (다른 시설 이용 중 또는 오늘 이용 횟수 소진: ${skipped.join(', ')})` : ''}` });
+    return res.status(400).json({ error: `배정 가능한 대기자 없음${req.isAdmin && skipped.length ? ` (다른 시설 이용 중 또는 오늘 이용 횟수 소진: ${skipped.join(', ')})` : ''}` });
   }
   await supabase.from('records').insert({ date: todayStr(), time: t, name: next.name, phone: next.phone, facility: 'PC', booth: pcKey, game: '-', active: true, grade: next.grade||'-', gender: next.gender||'-' });
   if (pcTimers[pcKey]) clearTimeout(pcTimers[pcKey]);
@@ -465,7 +580,7 @@ app.post('/api/pc/queue-assign', async (req, res) => {
   setPCCommand(pcKey, 'wakeup');
   const skipMsg = skipped.length ? ` (${skipped.join(', ')}님은 다른 시설 이용 중 등으로 순서 유지)` : '';
   await refreshAndBroadcast('notify', { type: 'queue_assign', message: `대기자 ${next.name} → ${pcKey} 자동 배정 완료 💡 켜기 명령 전송${skipMsg}` });
-  res.json({ ok: true, name: next.name, skipped });
+  res.json({ ok: true, name: next.name });
 });
 
 // ===================== API: 코인노래방 대기 =====================
@@ -480,7 +595,7 @@ app.post('/api/karaoke/queue', rateLimit(), async (req, res) => {
   res.json({ ok: true, position: state.karaokeQueue.length });
 });
 
-app.post('/api/karaoke/queue-assign', async (req, res) => {
+app.post('/api/karaoke/queue-assign', requireAdmin, async (req, res) => {
   const { booth } = req.body;
   if (!booth) return res.status(400).json({ error: 'booth 필요' });
   const { data: queue } = await supabase.from('karaoke_queue').select('*').order('id').limit(1);
@@ -498,12 +613,7 @@ app.post('/api/karaoke/queue-assign', async (req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/karaoke/queue-remove', async (req, res) => {
-  const { id } = req.body;
-  await supabase.from('karaoke_queue').delete().eq('id', id);
-  await refreshAndBroadcast();
-  res.json({ ok: true });
-});
+app.post('/api/karaoke/queue-remove', (req, res) => cancelQueue('karaoke_queue', req, res));
 
 // ===================== API: 포켓볼 대기 =====================
 app.post('/api/pool/queue', rateLimit(), async (req, res) => {
@@ -517,7 +627,7 @@ app.post('/api/pool/queue', rateLimit(), async (req, res) => {
   res.json({ ok: true, position: state.poolQueue.length });
 });
 
-app.post('/api/pool/queue-assign', async (req, res) => {
+app.post('/api/pool/queue-assign', requireAdmin, async (req, res) => {
   const { booth } = req.body;
   if (!booth) return res.status(400).json({ error: 'booth 필요' });
   const { data: queue } = await supabase.from('pool_queue').select('*').order('id').limit(1);
@@ -535,16 +645,28 @@ app.post('/api/pool/queue-assign', async (req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/pool/queue-remove', async (req, res) => {
-  const { id } = req.body;
-  await supabase.from('pool_queue').delete().eq('id', id);
-  await refreshAndBroadcast();
-  res.json({ ok: true });
-});
+app.post('/api/pool/queue-remove', (req, res) => cancelQueue('pool_queue', req, res));
 
 // ===================== API: 일반 종료 =====================
+// { id, last4 }: 그 기록 하나만 반납 (보드게임은 모든 팀의 booth가 '자유이용'이라 booth로 끝내면 전부 종료됨)
+// { facility, booth }: 부스 전체 종료 — 관리자 전용
 app.post('/api/end', async (req, res) => {
   const { facility, booth } = req.body;
+  if (req.body.id !== undefined) {
+    const id = Number(req.body.id);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: '잘못된 id' });
+    const { data } = await supabase.from('records').select('id, facility, phone, active').eq('id', id).limit(1);
+    const rec = data && data[0];
+    if (!rec || !rec.active) return res.status(404).json({ error: '이미 반납된 이용입니다' });
+    if (rec.facility === 'PC') return res.status(400).json({ error: 'PC는 PC 반납을 이용해주세요' });
+    if (!checkOwner(req, res, 'record:' + id, rec.phone)) return;
+    const { error } = await supabase.from('records').update({ active: false, end_time: nowStr() }).eq('id', id).eq('active', true);
+    if (error) return res.status(500).json({ error: error.message });
+    await refreshAndBroadcast();
+    return res.json({ ok: true });
+  }
+  if (!req.isAdmin) return res.status(401).json({ error: '화면을 새로고침한 뒤 다시 시도해주세요' });
+  if (!facility || !booth) return res.status(400).json({ error: '필수 항목 누락' });
   await supabase.from('records').update({ active: false, end_time: nowStr() }).eq('facility', facility).eq('booth', booth).eq('active', true);
   await refreshAndBroadcast();
   res.json({ ok: true });
@@ -652,7 +774,7 @@ app.get('/api/pc/commands', (req, res) => {
 });
 
 // 아래 두 엔드포인트는 관리자 화면의 수동 PC 켜기/끄기 버튼 전용입니다.
-// (세션 시작/종료 시 자동 켜기/끄기는 /api/pc/start, /api/pc/end 내부에서 별도로 처리되며 인증이 필요 없습니다)
+// (세션 시작/종료 시 자동 켜기/끄기는 /api/pc/start, /api/pc/end 내부에서 별도로 처리됩니다)
 app.post('/api/pc/wakeup', requireAdmin, async (req, res) => {
   const { pcKey } = req.body;
   if (!PC_CONFIG[pcKey]) return res.status(400).json({ error: '잘못된 PC' });

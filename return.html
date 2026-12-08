@@ -150,6 +150,8 @@ body{font-family:'Noto Sans KR',sans-serif;background:#f0f4f0;color:var(--txt);m
         <div class="ci-name" id="confirm-name">-</div>
         <div class="ci-meta" id="confirm-meta">-</div>
       </div>
+      <label for="confirm-last4" style="display:block;font-size:13px;font-weight:700;margin-bottom:6px;">등록한 연락처 뒤 4자리</label>
+      <input id="confirm-last4" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="0000" onkeydown="if(event.key==='Enter')doReturn()" style="width:100%;padding:12px;margin-bottom:16px;border:1.5px solid var(--bd);border-radius:8px;font-size:20px;font-weight:700;letter-spacing:6px;text-align:center;font-family:inherit;">
       <div class="btn-row">
         <button class="btn-cancel" onclick="closeConfirm()">취소</button>
         <button class="btn-confirm" onclick="doReturn()">✅ 반납하기</button>
@@ -277,8 +279,8 @@ function renderList() {
       groups[fac].forEach(r => {
         html += `<div class="active-item">
           <div class="ai-info">
-            <div class="ai-name">${r.name} <span style="font-size:11px;color:var(--txt2);font-weight:400">${r.gender||''} ${r.grade||''}</span></div>
-            <div class="ai-meta">📞 ${r.phone} · ⏰ ${fmtTime(r.time)} 이용 시작</div>
+            <div class="ai-name">${r.name} <span style="font-size:11px;color:var(--txt2);font-weight:400">${r.headcount||1}명</span></div>
+            <div class="ai-meta">⏰ ${fmtTime(r.time)} 이용 시작</div>
           </div>
           <div class="ai-booth">${r.booth}</div>
           <button class="return-btn" onclick="confirmReturn(${r.id},'${r.facility}','${r.booth}','${r.name}','${fmtTime(r.time)}','${r.facility} ${r.booth}')">반납</button>
@@ -296,7 +298,9 @@ function confirmReturn(recordId, facility, booth, name, startTime, label) {
   pendingReturn = { recordId, facility, booth };
   document.getElementById('confirm-name').textContent = name || '-';
   document.getElementById('confirm-meta').textContent = `${label} · 이용 시작: ${startTime}`;
+  document.getElementById('confirm-last4').value = '';
   document.getElementById('ov-confirm').classList.add('open');
+  document.getElementById('confirm-last4').focus();
 }
 function closeConfirm() {
   pendingReturn = null;
@@ -306,6 +310,8 @@ function closeConfirm() {
 async function doReturn() {
   if (!pendingReturn) return;
   const { recordId, facility, booth } = pendingReturn;
+  const last4 = document.getElementById('confirm-last4').value.trim();
+  if (!/^\d{4}$/.test(last4)) { toast('연락처 뒤 4자리를 입력해 주세요'); return; }
   closeConfirm();
 
   try {
@@ -315,19 +321,20 @@ async function doReturn() {
       const r = await fetch(SERVER + '/api/pc/end', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pcKey: booth })
+        body: JSON.stringify({ pcKey: booth, last4 })
       });
       res = await r.json();
     } else {
       const r = await fetch(SERVER + '/api/end', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ facility, booth })
+        body: JSON.stringify({ id: recordId, last4 })
       });
       res = await r.json();
     }
     if (res.ok) {
       showSuccess(facility, booth);
+      fetchState();
     } else {
       toast('반납 오류: ' + (res.error || '알 수 없는 오류'));
     }
