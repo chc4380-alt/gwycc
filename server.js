@@ -188,7 +188,7 @@ async function getState(forceRefresh = false) {
     id: r.id, date: r.date, time: r.time,
     name: r.name, phone: r.phone, facility: r.facility,
     booth: r.booth, game: r.game || '-', active: r.active, endTime: r.end_time,
-    grade: r.grade || '-', gender: r.gender || '-', headcount: r.headcount || 1,
+    grade: r.grade || '-', gender: r.gender || '-', headcount: r.headcount || 1, endMs: recordEndMs(r),
   }));
 
   const pcStatus = {};
@@ -223,7 +223,8 @@ function publicRequest(r) {
   return { id: r.id, booth: r.booth, name: maskName(r.name), headcount: r.headcount, time: r.time, status: r.status === 'processing' ? 'pending' : r.status, reason: r.reason, mics: KARAOKE_MICS[r.booth] || '' };
 }
 function publicState(state) {
-  const queue = q => q.map(x => ({ id: x.id, name: maskName(x.name), time: x.time }));
+  state = withCalls(state);
+  const queue = q => q.map(x => ({ id: x.id, name: maskName(x.name), time: x.time, calledUntil: x.calledUntil }));
   const pcStatus = {};
   Object.entries(state.pcStatus).forEach(([k, s]) => {
     pcStatus[k] = { free: s.free, user: maskName(s.user), time: s.time, endTime: s.endTime, endMs: s.endMs };
@@ -231,7 +232,7 @@ function publicState(state) {
   return {
     records: state.records.filter(r => r.active).map(r => ({
       id: r.id, date: r.date, time: r.time, name: maskName(r.name),
-      facility: r.facility, booth: r.booth, active: r.active, headcount: r.headcount,
+      facility: r.facility, booth: r.booth, active: r.active, headcount: r.headcount, endMs: r.endMs,
     })),
     pcStatus,
     pcQueue: queue(state.pcQueue), karaokeQueue: queue(state.karaokeQueue), poolQueue: queue(state.poolQueue),
@@ -332,7 +333,7 @@ app.get('/api/state', async (req, res) => {
   try {
     const state = await getState();
     sweepRequests();
-    res.json(req.isAdmin ? state : publicState(state));
+    res.json(req.isAdmin ? withCalls(state) : publicState(state));
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -464,6 +465,9 @@ app.post('/api/register', rateLimit(), async (req, res) => {
   if (!name || !phone) return res.status(400).json({ error: '필수 항목 누락' });
   if (facility === KARAOKE && !req.isAdmin) return res.status(403).json({ error: '노래방은 선생님 승인이 필요합니다. 화면을 새로고침한 뒤 다시 신청해주세요' });
   if (await hasActiveUsage(phone)) return res.status(409).json({ error: '이미 다른 시설을 이용 중입니다' });
+  const missed = await checkMissed(req, res, phone);
+  if (missed === null) return;
+  if (facility === '포켓볼' && await heldForQueue(req, 'pool_queue')) return res.status(409).json({ error: '대기하던 사람이 먼저예요. 대기를 걸어 주세요' });
   const { data, error } = await supabase.from('records').insert({
     date: todayStr(), time: nowStr(), name, phone, facility, booth: booth || '-',
     game: game || '-', active: true, grade: grade || '-', gender: gender || '-',
@@ -471,7 +475,7 @@ app.post('/api/register', rateLimit(), async (req, res) => {
   }).select().single();
   if (error) return res.status(500).json({ error: error.message });
   await refreshAndBroadcast('notify', { type: 'register', message: `${facility} 등록 — ${name} ${gender||''} ${grade||''} ${headcount>1?headcount+'명':''} (${booth || '자유이용'})` });
-  res.json({ ok: true, record: data });
+  res.json({ ok: true, record: data, missed });
 });
 
 // ===================== API: PC 시작 =====================
@@ -488,6 +492,9 @@ app.post('/api/pc/start', rateLimit(), async (req, res) => {
     if (await hasActiveUsage(phone)) return res.status(409).json({ error: '이미 다른 시설을 이용 중입니다' });
     if ((await pcUsesToday(phone)) >= PC_DAILY_LIMIT) return res.status(403).json({ error: `오늘 PC 이용 횟수(${PC_DAILY_LIMIT}회)를 모두 사용하셨습니다` });
   }
+  const missed = await checkMissed(req, res, phone);
+  if (missed === null) return;
+  if (await heldForQueue(req, 'pc_queue')) return res.status(409).json({ error: '대기하던 사람이 먼저예요. 대기를 걸어 주세요' });
   const t = nowStr(); const endMs = Date.now() + 60 * 60 * 1000;
   const endTimeStr = new Date(endMs).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', timeZone: KR_TZ, hour12: false });
   // free===true 조건을 걸어 원자적으로 선점 (동시 요청 시 중복 배정 방지)
@@ -502,7 +509,7 @@ app.post('/api/pc/start', rateLimit(), async (req, res) => {
   setPCCommand(pcKey, 'wakeup');
   console.log(`[자동 WOL] ${pcKey} 켜기 명령 전송`);
   await refreshAndBroadcast('notify', { type: 'pc_start', message: `${pcKey} 이용 시작 — ${name} ${gender||''} ${grade||''} (종료: ${endTimeStr}) 💡 자동 켜기 명령 전송`, pcKey });
-  res.json({ ok: true, endTime: endTimeStr });
+  res.json({ ok: true, endTime: endTimeStr, missed });
 });
 
 // ===================== API: PC 종료 =====================
@@ -527,6 +534,8 @@ app.post('/api/pc/queue', rateLimit(), async (req, res) => {
   if (!name || !phone) return res.status(400).json({ error: '필수 항목 누락' });
   if (await hasActiveUsage(phone)) return res.status(409).json({ error: '이미 다른 시설을 이용 중입니다' });
   if ((await pcUsesToday(phone)) >= PC_DAILY_LIMIT) return res.status(403).json({ error: `오늘 PC 이용 횟수(${PC_DAILY_LIMIT}회)를 모두 사용하셨습니다` });
+  if (await inAnyQueue(phone)) return res.status(409).json({ error: '이미 대기 중입니다. 대기는 한 곳만 걸 수 있어요' });
+  if ((await checkMissed(req, res, phone)) === null) return;
   await supabase.from('pc_queue').insert({ name, phone, time: nowStr(), grade: grade || '-' });
   const state = await refreshAndBroadcast('notify', { type: 'queue', message: `PC 대기 등록 — ${name} ${grade||''}` });
   res.json({ ok: true, position: state.pcQueue.length });
@@ -600,6 +609,8 @@ app.post('/api/karaoke/queue', rateLimit(), async (req, res) => {
   name = sanitizeText(name, 30); phone = formatPhone(sanitizeText(phone, 20)); grade = sanitizeText(grade, 20);
   if (!name || !phone) return res.status(400).json({ error: '필수 항목 누락' });
   if (await hasActiveUsage(phone)) return res.status(409).json({ error: '이미 다른 시설을 이용 중입니다' });
+  if (await inAnyQueue(phone)) return res.status(409).json({ error: '이미 대기 중입니다. 대기는 한 곳만 걸 수 있어요' });
+  if ((await checkMissed(req, res, phone)) === null) return;
   await supabase.from('karaoke_queue').insert({ name, phone, time: nowStr(), grade: grade || '-' });
   const state = await refreshAndBroadcast('notify', { type: 'karaoke_queue', message: `코인노래방 대기 — ${name} ${grade||''}` });
   res.json({ ok: true, position: state.karaokeQueue.length });
@@ -681,6 +692,9 @@ app.post('/api/karaoke/request', rateLimit(), async (req, res) => {
     if ((state.facilityStatus['karaoke' + (idx + 1)] || {}).inspection) return res.status(409).json({ error: '점검 중인 부스입니다' });
     if (await hasActiveUsage(phone)) return res.status(409).json({ error: '이미 다른 시설을 이용 중입니다' });
     if (await boothInUse(booth)) return res.status(409).json({ error: '이미 이용 중인 부스입니다' });
+    const missed = await checkMissed(req, res, phone);
+    if (missed === null) return;
+    if (await heldForQueue(req, 'karaoke_queue')) return res.status(409).json({ error: '대기하던 사람이 먼저예요. 대기를 걸어 주세요' });
     // 여기부터 push까지는 기다리는 작업이 없어 동시에 신청해도 한 팀만 통과한다
     sweepRequests();
     if (boothRequested(booth)) return res.status(409).json({ error: '다른 팀이 승인을 기다리는 부스입니다' });
@@ -695,7 +709,7 @@ app.post('/api/karaoke/request', rateLimit(), async (req, res) => {
     };
     karaokeRequests.push(r);
     pushToStaff().catch(e => console.error('[알림 오류]', e.message));
-    res.json({ ok: true, id: r.id });
+    res.json({ ok: true, id: r.id, missed });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -723,6 +737,231 @@ app.post('/api/karaoke/agree', rateLimit(), async (req, res) => {
   }
   res.json({ ok: true });
 });
+
+// ===================== 이용시간 자동 종료 / 미반납 기록 =====================
+// PC 말고 다른 시설은 반납을 누르지 않으면 계속 '이용중'으로 남아 빈자리가 막힌다.
+// 이용시간이 지나면 자동으로 끝내고 게임 칸에 '미반납'을 붙인다. 노래방은 마이크를 확인해야 하므로 자동으로 끝내지 않는다.
+const FAC_LIMIT_MIN = { '코인노래방': 60, '닌텐도': 60, '오락기': 60, '포켓볼': 60, '보드게임': 120 };
+const MISSED = '미반납';
+const MISSED_LIMIT = 3;   // 최근 MISSED_DAYS일 동안 이만큼 쌓이면 키오스크 등록을 막고 직원에게 보낸다
+const MISSED_DAYS = 30;
+
+// "2026. 12. 9." + "17:23:05" (한국 시간) → ms
+function startMsOf(date, time) {
+  const d = /(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})/.exec(date || '');
+  const t = /(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(time || '00:00:00');
+  if (!d || !t) return null;
+  return Date.UTC(+d[1], +d[2] - 1, +d[3], +t[1] - 9, +t[2], +(t[3] || 0));
+}
+function recordEndMs(r) {
+  const lim = FAC_LIMIT_MIN[r.facility];
+  const s = lim ? startMsOf(r.date, r.time) : null;
+  return s === null ? null : s + lim * 60000;
+}
+const hhmm = ms => new Date(ms).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', timeZone: KR_TZ, hour12: false });
+const withMissed = game => (game && game !== '-' ? game + ' · ' : '') + MISSED;
+
+// 이미 끝났어야 하는 이용(rows)을 미반납으로 끝낸다
+async function endAsMissed(rows) {
+  let n = 0;
+  for (const r of rows) {
+    const { data } = await supabase.from('records')
+      .update({ active: false, end_time: hhmm(recordEndMs(r) || Date.now()), game: withMissed(r.game) })
+      .eq('id', r.id).eq('active', true).select();
+    if (data && data.length) n++;
+  }
+  return n;
+}
+let autoEndBusy = false;
+async function autoEndTick() {
+  if (autoEndBusy) return;
+  autoEndBusy = true;
+  try {
+    const { data, error } = await supabase.from('records').select('*').eq('active', true).neq('facility', 'PC');
+    if (error) throw new Error(error.message);
+    const now = Date.now();
+    const due = data.filter(r => r.facility !== KARAOKE && recordEndMs(r) !== null && recordEndMs(r) <= now);
+    if (due.length && await endAsMissed(due)) {
+      console.log(`[자동 종료] 이용시간이 지난 ${due.length}건을 미반납으로 종료`);
+      await refreshAndBroadcast();
+    }
+  } catch (e) { console.error('[자동 종료 오류]', e.message); }
+  autoEndBusy = false;
+}
+setInterval(autoEndTick, 30000);
+
+async function missedCount(phone) {
+  if (String(phone || '').replace(/\D/g, '').length < 4) return 0;
+  const { data, error } = await supabase.from('records').select('date, game').eq('phone', phone).like('game', '%' + MISSED);
+  if (error) return 0;
+  const since = Date.now() - MISSED_DAYS * 864e5;
+  return data.filter(r => (startMsOf(r.date) || 0) >= since).length;
+}
+// 등록 전에 부른다. 막아야 하면 응답을 보내고 null, 아니면 미반납 횟수(경고용)를 돌려준다.
+async function checkMissed(req, res, phone) {
+  if (req.isAdmin) return 0;
+  const n = await missedCount(phone);
+  if (n >= MISSED_LIMIT) {
+    res.status(403).json({ error: `반납하지 않은 기록이 ${n}번 있어요. 선생님께 말씀해 주세요` });
+    return null;
+  }
+  return n;
+}
+
+app.get('/api/missed', requireAdmin, async (req, res) => {
+  res.header('Cache-Control', 'no-store');
+  const { data, error } = await supabase.from('records').select('date, name, phone, facility, game').like('game', '%' + MISSED);
+  if (error) return res.status(500).json({ error: error.message });
+  const since = Date.now() - MISSED_DAYS * 864e5;
+  const by = new Map();
+  for (const r of data) {
+    if ((startMsOf(r.date) || 0) < since) continue;
+    const p = by.get(r.phone) || { phone: r.phone, name: r.name, count: 0, last: '', lastFacility: '' };
+    p.count++; p.name = r.name; p.last = r.date; p.lastFacility = r.facility;
+    by.set(r.phone, p);
+  }
+  res.json({ limit: MISSED_LIMIT, days: MISSED_DAYS, people: [...by.values()].sort((a, b) => b.count - a.count) });
+});
+// 직원이 이야기를 나눈 뒤 '확인 처리'하면 횟수에서 빠진다 (기록에는 '미반납 확인됨'으로 남음)
+app.post('/api/missed/clear', requireAdmin, async (req, res) => {
+  const phone = String((req.body || {}).phone || '');
+  if (!phone) return res.status(400).json({ error: '연락처 필요' });
+  const { data, error } = await supabase.from('records').select('id, game').eq('phone', phone).like('game', '%' + MISSED);
+  if (error) return res.status(500).json({ error: error.message });
+  for (const r of data) await supabase.from('records').update({ game: r.game + ' 확인됨' }).eq('id', r.id);
+  res.json({ ok: true, cleared: data.length });
+});
+
+// ===================== 대기 호출 =====================
+// 자리가 나면 대기 순서대로 키오스크에 크게 부르고, 5분 안에 [사용하기]를 누르지 않으면 대기를 자동 취소한다.
+// 부른 사람 몫의 자리는 다른 사람이 바로 등록하지 못하게 비워 둔다.
+const CALL_MS = 5 * 60000;
+const queueCalls = new Map();        // 'pc_queue:12' → 호출 마감 시각(ms)
+const QUEUE_DEFS = {
+  pc_queue: { key: 'pcQueue', label: 'PC' },
+  karaoke_queue: { key: 'karaokeQueue', label: '코인노래방' },
+  pool_queue: { key: 'poolQueue', label: '포켓볼' },
+};
+// 지금 비어 있고 바로 쓸 수 있는 자리
+function freeSlots(table, state) {
+  const fs = id => (state.facilityStatus[id] || {}).inspection;
+  const inUse = (fac, booth) => state.records.some(r => r.active && r.facility === fac && r.booth === booth);
+  if (table === 'pc_queue') return Object.keys(PC_CONFIG).filter((k, i) => state.pcStatus[k] && state.pcStatus[k].free && !fs('pc' + (i + 1)));
+  if (table === 'karaoke_queue') return KARAOKE_BOOTHS.filter((b, i) => !fs('karaoke' + (i + 1)) && !inUse(KARAOKE, b) && !boothRequested(b));
+  return fs('pool') ? [] : ['1다이'].filter(b => !inUse('포켓볼', b));
+}
+const callsFor = table => [...queueCalls.keys()].filter(k => k.startsWith(table + ':')).length;
+// 대기하는 사람을 위해 남겨 둔 자리가 있으면 true (관리자는 상관없음)
+async function heldForQueue(req, table) {
+  if (req.isAdmin) return false;
+  const state = await getState();
+  const waiting = (state[QUEUE_DEFS[table].key] || []).length;
+  return waiting > 0 && freeSlots(table, state).length <= callsFor(table);
+}
+function withCalls(state) {
+  const add = (table, list) => list.map(x => ({ ...x, calledUntil: queueCalls.get(table + ':' + x.id) || null }));
+  return { ...state, pcQueue: add('pc_queue', state.pcQueue), karaokeQueue: add('karaoke_queue', state.karaokeQueue), poolQueue: add('pool_queue', state.poolQueue) };
+}
+let callBusy = false;
+async function callTick() {
+  if (callBusy) return;
+  callBusy = true;
+  try {
+    let changed = false;
+    const now = Date.now();
+    for (const [key, until] of queueCalls) {
+      if (until > now) continue;
+      const [table, id] = key.split(':');
+      queueCalls.delete(key);
+      await supabase.from(table).delete().eq('id', id);
+      console.log(`[대기 자동 취소] ${QUEUE_DEFS[table].label} 호출 5분 응답 없음`);
+      changed = true;
+    }
+    if (changed) invalidateCache();
+    const state = await getState();
+    for (const table of Object.keys(QUEUE_DEFS)) {
+      const list = state[QUEUE_DEFS[table].key] || [];
+      // 배정·취소되어 대기열에서 사라진 호출 정리
+      for (const key of [...queueCalls.keys()]) {
+        if (key.startsWith(table + ':') && !list.some(x => key === table + ':' + x.id)) queueCalls.delete(key);
+      }
+      let need = freeSlots(table, state).length - callsFor(table);
+      for (const x of list) {
+        if (need <= 0) break;
+        if (queueCalls.has(table + ':' + x.id)) continue;
+        // 다른 시설을 이용 중이거나 PC 횟수를 다 쓴 사람은 건너뛰고 순서를 유지한다
+        if (await hasActiveUsage(x.phone)) continue;
+        if (table === 'pc_queue' && (await pcUsesToday(x.phone)) >= PC_DAILY_LIMIT) continue;
+        queueCalls.set(table + ':' + x.id, Date.now() + CALL_MS);
+        console.log(`[대기 호출] ${QUEUE_DEFS[table].label}`);
+        need--; changed = true;
+      }
+    }
+    if (changed) await refreshAndBroadcast();
+  } catch (e) { console.error('[대기 호출 오류]', e.message); }
+  callBusy = false;
+}
+setInterval(callTick, 5000);
+
+// 부른 사람이 키오스크에서 [사용하기] (연락처 뒤 4자리 확인)
+app.post('/api/queue/claim', rateLimit(), async (req, res) => {
+  try {
+    const { table } = req.body || {};
+    const id = Number((req.body || {}).id);
+    if (!QUEUE_DEFS[table] || !Number.isInteger(id)) return res.status(400).json({ error: '잘못된 요청' });
+    const key = table + ':' + id;
+    if (!(queueCalls.get(key) > Date.now())) return res.status(409).json({ error: '호출 시간이 지났거나 아직 차례가 아닙니다' });
+    const { data } = await supabase.from(table).select('*').eq('id', id).limit(1);
+    const q = data && data[0];
+    if (!q) { queueCalls.delete(key); return res.status(404).json({ error: '이미 취소되었거나 배정된 대기입니다' }); }
+    if (!checkOwner(req, res, key, q.phone)) return;
+    if (await hasActiveUsage(q.phone)) return res.status(409).json({ error: '이미 다른 시설을 이용 중입니다' });
+    invalidateCache();
+    const slot = freeSlots(table, await getState(true))[0];
+    if (!slot) return res.status(409).json({ error: '자리가 아직 비지 않았습니다. 잠시 후 다시 눌러 주세요' });
+    const t = nowStr();
+    let msg;
+    if (table === 'pc_queue') {
+      if ((await pcUsesToday(q.phone)) >= PC_DAILY_LIMIT) return res.status(403).json({ error: `오늘 PC 이용 횟수(${PC_DAILY_LIMIT}회)를 모두 사용하셨습니다` });
+      const endMs = Date.now() + 60 * 60000;
+      const { data: claimed } = await supabase.from('pc_status')
+        .update({ free: false, user_name: q.name, phone: q.phone, start_time: t, end_time: hhmm(endMs), end_ms: endMs })
+        .eq('pc_key', slot).eq('free', true).select();
+      if (!claimed || !claimed.length) return res.status(409).json({ error: '다시 눌러 주세요' });
+      await supabase.from(table).delete().eq('id', id);
+      await supabase.from('records').insert({ date: todayStr(), time: t, name: q.name, phone: q.phone, facility: 'PC', booth: slot, game: '-', active: true, grade: q.grade || '-', gender: q.gender || '-' });
+      if (pcTimers[slot]) clearTimeout(pcTimers[slot]);
+      pcTimers[slot] = setTimeout(() => endPC(slot, true), 60 * 60000);
+      setPCCommand(slot, 'wakeup');
+      msg = `${slot} 이용 시작! (${hhmm(endMs)}까지)`;
+    } else if (table === 'karaoke_queue') {
+      // 노래방은 대기했더라도 선생님 승인과 이용 동의를 거친다
+      lastRequestId = Math.max(Date.now(), lastRequestId + 1);
+      karaokeRequests.push({
+        id: lastRequestId, name: q.name, phone: q.phone, booth: slot, time: t, grade: q.grade || '-', gender: q.gender || '-',
+        headcount: q.headcount || 1, status: 'pending', by: '', reason: '', expiresAt: Date.now() + REQUEST_TTL_MS, closedAt: 0,
+      });
+      await supabase.from(table).delete().eq('id', id);
+      pushToStaff().catch(e => console.error('[알림 오류]', e.message));
+      msg = `${slot} 신청! 선생님 승인을 기다려 주세요`;
+    } else {
+      await supabase.from(table).delete().eq('id', id);
+      await supabase.from('records').insert({ date: todayStr(), time: t, name: q.name, phone: q.phone, facility: '포켓볼', booth: slot, game: '-', active: true, grade: q.grade || '-', gender: q.gender || '-', headcount: q.headcount || 1 });
+      msg = `포켓볼 ${slot} 이용 시작!`;
+    }
+    queueCalls.delete(key);
+    await refreshAndBroadcast();
+    res.json({ ok: true, message: msg });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// 대기는 한 사람당 하나만
+async function inAnyQueue(phone) {
+  for (const table of Object.keys(QUEUE_DEFS)) {
+    const { data } = await supabase.from(table).select('id').eq('phone', phone).limit(1);
+    if (data && data.length) return true;
+  }
+  return false;
+}
 
 // ===================== 선생님 휴대폰 (승인 화면) =====================
 // 관리자 화면에서 만든 1회용 번호로 휴대폰을 등록하면 그 휴대폰만의 토큰을 준다.
@@ -941,6 +1180,8 @@ app.post('/api/pool/queue', rateLimit(), async (req, res) => {
   name = sanitizeText(name, 30); phone = formatPhone(sanitizeText(phone, 20)); grade = sanitizeText(grade, 20);
   if (!name || !phone) return res.status(400).json({ error: '필수 항목 누락' });
   if (await hasActiveUsage(phone)) return res.status(409).json({ error: '이미 다른 시설을 이용 중입니다' });
+  if (await inAnyQueue(phone)) return res.status(409).json({ error: '이미 대기 중입니다. 대기는 한 곳만 걸 수 있어요' });
+  if ((await checkMissed(req, res, phone)) === null) return;
   await supabase.from('pool_queue').insert({ name, phone, time: nowStr(), grade: grade || '-' });
   const state = await refreshAndBroadcast('notify', { type: 'pool_queue', message: `포켓볼 대기 등록 — ${name} ${grade||''}` });
   res.json({ ok: true, position: state.poolQueue.length });
@@ -986,6 +1227,8 @@ app.post('/api/end', async (req, res) => {
   }
   if (!req.isAdmin) return res.status(401).json({ error: '화면을 새로고침한 뒤 다시 시도해주세요' });
   if (!facility || !booth) return res.status(400).json({ error: '필수 항목 누락' });
+  const { data: open } = await supabase.from('records').select('*').eq('facility', facility).eq('booth', booth).eq('active', true);
+  await endAsMissed((open || []).filter(r => recordEndMs(r) !== null && recordEndMs(r) <= Date.now()));
   await supabase.from('records').update({ active: false, end_time: nowStr() }).eq('facility', facility).eq('booth', booth).eq('active', true);
   await refreshAndBroadcast();
   res.json({ ok: true });
@@ -1161,5 +1404,6 @@ app.listen(PORT, '0.0.0.0', async () => {
   console.log('========================================');
   await restoreTimers();
   await ensureStaffStore();
+  autoEndTick();
   console.log('  [DB] Supabase 연결 완료');
 });
