@@ -60,6 +60,11 @@ body{font-family:'Noto Sans KR',sans-serif;background:#f0f4f0;color:var(--txt);m
 .kr-mic{font-size:44px;font-weight:900;color:#15803d;padding-top:22px;line-height:1.2;}
 .kr-btns button:disabled{background:#d1d5db;color:#6b7280;cursor:not-allowed;}
 .kr-card.approved .kr-top,.kr-card.agreed .kr-top{background:#15803d;}
+.kr-card.call .kr-top{background:#d97706;}
+.kr-card.ending .kr-top{background:#b45309;}
+.kr-req.call{background:#d97706;}
+.kr-req.ending{background:#b45309;}
+.kr-count{font-size:40px;font-weight:900;color:#b45309;font-variant-numeric:tabular-nums;}
 .kr-card.rejected .kr-top,.kr-card.expired .kr-top{background:#b91c1c;}
 .kr-em{font-size:72px;line-height:1.1;}
 .kr-h{font-size:34px;font-weight:900;line-height:1.3;margin-top:8px;}
@@ -981,8 +986,8 @@ function renderPCQueue(){
   const freePC=getFirstFreePC();
   q.forEach((x,i)=>{
     const el=document.createElement('div');el.className='qi';
-    const useBtn=(i===0&&freePC)?`<button onclick="useQueuePC()" style="background:#dcfce7;color:#16a34a;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;margin-right:4px;">✅ 사용하기</button>`:'';
-    el.innerHTML=`<div class="qr">${i+1}</div><div style="flex:1"><div class="qn">${x.name}</div><div class="qm">${x.time}</div></div>${useBtn}<button onclick="cancelPCQueue(${x.id})" style="background:#fee2e2;color:#dc2626;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;">취소</button>`;
+    const useBtn=false?`<button onclick="useQueuePC()" style="background:#dcfce7;color:#16a34a;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;margin-right:4px;">✅ 사용하기</button>`:'';
+    el.innerHTML=`<div class="qr">${i+1}</div><div style="flex:1"><div class="qn">${x.name}</div><div class="qm">${x.time}${x.calledUntil?' · <b style="color:#d97706">🔔 호출 중</b>':''}</div></div>${useBtn}<button onclick="cancelPCQueue(${x.id})" style="background:#fee2e2;color:#dc2626;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;">취소</button>`;
     d.appendChild(el);
   });
 }
@@ -1041,8 +1046,10 @@ function renderKaraokeRequests(){
     expired:r=>`⏰ ${r.booth} ${r.name}님 — 선생님이 자리에 없어 취소됐어요. 다시 신청해 주세요`,
   };
   document.getElementById('kr-requests').innerHTML=krVisible().filter(r=>text[r.status]).map(r=>
-    `<div class="kr-req ${r.status}"><span>${text[r.status](r)}</span>${['pending','approved'].includes(r.status)?`<button onclick="showKrBig('${krKey(r)}')">크게 보기</button>`:''}</div>`).join('');
+    `<div class="kr-req ${r.status}"><span>${text[r.status](r)}</span>${['pending','approved'].includes(r.status)?`<button onclick="showKrBig('${krKey(r)}')">크게 보기</button>`:''}</div>`).join('')
+    +extraNotices().map(x=>`<div class="kr-req ${x.cls}"><span>${x.line}</span><button onclick="showKrBig('${x.key}')">크게 보기</button></div>`).join('');
   renderKrBig();
+  tickCountdowns();
 }
 // 큰 안내창: 승인 대기와 결과를 화면 가운데에 띄운다. 닫아도 위쪽 띠에는 남고, 상태가 바뀌면(승인 등) 다시 뜬다.
 const KR_BIG={
@@ -1061,9 +1068,53 @@ function renderKrBig(){
     <div class="kr-top"><div class="kr-em">${t.em}</div><div class="kr-h">${t.h}</div><div class="kr-who">${r.booth} · ${r.name}님${r.headcount>1?' · '+r.headcount+'명':''}</div></div>
     ${r.status==='approved'?krTerms(r):`${r.status==='agreed'?`<div class="kr-mic">${r.mics}</div>`:''}<div class="kr-msg">${t.msg(r)}</div><div class="kr-sub">${t.sub}</div>
     <div class="kr-btns">${r.status==='pending'?`<button class="gray" onclick="cancelKaraokeRequest(${r.id})">신청 취소</button><button onclick="closeKrBig('${krKey(r)}')">창 작게 하기</button>`:`<button onclick="closeKrBig('${krKey(r)}')">확인</button>`}</div>`}</div>`;}).join('');
-  if(html===krBigHtml)return;krBigHtml=html;
+  const all=html+extraNotices().filter(x=>!krClosed.has(x.key)).map(x=>x.card).join('');
+  if(all===krBigHtml)return;krBigHtml=all;
   const el=document.getElementById('kr-big');
-  el.innerHTML=html;el.classList.toggle('open',!!html);
+  el.innerHTML=all;el.classList.toggle('open',!!all);
+  tickCountdowns();
+}
+// ===================== 대기 호출 · 곧 끝나는 이용 =====================
+const QUEUES=[['pcQueue','pc_queue','PC'],['karaokeQueue','karaoke_queue','코인노래방'],['poolQueue','pool_queue','포켓볼']];
+const LEFT_WARN_MS=5*60000;
+function bigCard(cls,em,h,who,body,btns){
+  return `<div class="kr-card ${cls}"><div class="kr-top"><div class="kr-em">${em}</div><div class="kr-h">${h}</div><div class="kr-who">${who}</div></div>${body}<div class="kr-btns">${btns}</div></div>`;
+}
+function extraNotices(){
+  const now=Date.now(),out=[];
+  QUEUES.forEach(([k,table,label])=>(state[k]||[]).filter(x=>x.calledUntil>now).forEach(x=>{
+    const key='call:'+table+':'+x.id;
+    out.push({key,cls:'call',line:`🔔 ${label} 대기 ${x.name}님 차례예요! <b data-until="${x.calledUntil}"></b> 안에 사용하기를 눌러 주세요`,
+      card:bigCard('call','🔔',x.name+'님 차례예요!',label+' 대기',
+        `<div class="kr-msg"><span class="kr-count" data-until="${x.calledUntil}"></span><br>안에 [사용하기]를 눌러 주세요</div><div class="kr-sub">누르지 않으면 대기가 자동으로 취소되고 다음 사람을 불러요.</div>`,
+        `<button class="gray" onclick="closeKrBig('${key}')">창 작게 하기</button><button onclick="claimQueue('${table}',${x.id},this)">사용하기</button>`)});
+  }));
+  (state.records||[]).filter(r=>r.active&&r.endMs&&r.endMs-now<=LEFT_WARN_MS&&(r.endMs>now||r.facility==='코인노래방')).forEach(r=>{
+    const key='end:'+r.id+(r.endMs>now?'':':over'),kr=r.facility==='코인노래방',over=r.endMs<=now;
+    const where=r.facility+(r.booth&&r.booth!=='자유이용'?' '+r.booth:'');
+    out.push({key,cls:'ending',line:over?`⏰ ${where} ${r.name}님 — 이용시간이 끝났어요. 마이크를 돌려놓고 반납해 주세요`:`⏰ ${where} ${r.name}님 — <b data-until="${r.endMs}"></b> 뒤 이용시간이 끝나요`,
+      card:bigCard('ending','⏰',over?'이용시간이 끝났어요':'곧 이용시간이 끝나요',where+' · '+r.name+'님',
+        (over?'<div class="kr-msg">마이크와 커버를 카운터에 돌려놓고<br>반납해 주세요</div>':`<div class="kr-msg">남은 시간 <span class="kr-count" data-until="${r.endMs}"></span></div>`)
+        +`<div class="kr-sub">${kr?'마이크와 커버를 카운터에 돌려놓은 뒤 ':''}반납 화면에서 꼭 반납해 주세요. 반납하지 않으면 미반납으로 기록되고, 3번이 되면 이용이 막혀요.</div>`,
+        `<button onclick="closeKrBig('${key}')">확인</button>`)});
+  });
+  return out;
+}
+function tickCountdowns(){
+  document.querySelectorAll('[data-until]').forEach(el=>{
+    const s=Math.max(0,Math.ceil((+el.dataset.until-Date.now())/1000));
+    el.textContent=Math.floor(s/60)+'분 '+String(s%60).padStart(2,'0')+'초';
+  });
+}
+setInterval(tickCountdowns,1000);
+async function claimQueue(table,id,btn){
+  const last4=askLast4('사용하려면');if(!last4)return;
+  btn.disabled=true;
+  try{
+    const r=await api('/api/queue/claim',{table,id,last4});
+    toast(r.ok?'✅ '+r.message:'실패: '+(r.error||'다시 시도해 주세요'));
+  }catch(e){toast('서버 연결 오류');}
+  btn.disabled=false;fetchState();
 }
 // 승인 뒤 이용 안내. 동의에 체크해야 마이크 번호와 입장 안내가 나온다.
 function krTerms(r){
@@ -1132,7 +1183,7 @@ function renderKaraokeModal(){
     d.innerHTML='';
     q.forEach((x,i)=>{
       const el=document.createElement('div');el.className='qi';
-      el.innerHTML=`<div class="qr">${i+1}</div><div style="flex:1"><div class="qn">${x.name}</div><div class="qm">${x.time}</div></div><button onclick="cancelKaraokeQueue(${x.id})" style="background:#fee2e2;color:#dc2626;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;">취소</button>`;
+      el.innerHTML=`<div class="qr">${i+1}</div><div style="flex:1"><div class="qn">${x.name}</div><div class="qm">${x.time}${x.calledUntil?' · <b style="color:#d97706">🔔 호출 중</b>':''}</div></div><button onclick="cancelKaraokeQueue(${x.id})" style="background:#fee2e2;color:#dc2626;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;">취소</button>`;
       d.appendChild(el);
     });
   }
@@ -1231,7 +1282,7 @@ function renderPoolModal(){
     d.innerHTML='';
     q.forEach((x,i)=>{
       const el=document.createElement('div');el.className='qi';
-      el.innerHTML=`<div class="qr">${i+1}</div><div style="flex:1"><div class="qn">${x.name}</div><div class="qm">${x.time}</div></div><button onclick="cancelPoolQueue(${x.id})" style="background:#fee2e2;color:#dc2626;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;">취소</button>`;
+      el.innerHTML=`<div class="qr">${i+1}</div><div style="flex:1"><div class="qn">${x.name}</div><div class="qm">${x.time}${x.calledUntil?' · <b style="color:#d97706">🔔 호출 중</b>':''}</div></div><button onclick="cancelPoolQueue(${x.id})" style="background:#fee2e2;color:#dc2626;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;">취소</button>`;
       d.appendChild(el);
     });
   }
@@ -1485,7 +1536,10 @@ async function checkPw(){
 // ===================== HELPERS =====================
 async function api(path,body){
   const r=await fetch(SERVER+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  return r.json();
+  const j=await r.json();
+  // 반납하지 않은 기록이 있으면 등록은 되지만 한 번 더 알려준다
+  if(j.ok&&j.missed>0)setTimeout(()=>toast(`⚠️ 반납하지 않은 기록이 ${j.missed}번 있어요. 3번이 되면 등록이 막혀요`),3200);
+  return j;
 }
 // 본인 확인용 연락처 뒤 4자리 입력 (취소하거나 형식이 틀리면 null)
 function askLast4(why){

@@ -409,6 +409,11 @@ hr.dv{border:none;border-top:1px solid var(--bd);margin:12px 0;}
           <div id="adm-pool-queue"></div>
         </div>
         <div class="sec-card"><div class="sec-title">🎲 보드게임</div><div class="fac-rows" id="adm-others"></div></div>
+        <div class="sec-card">
+          <div class="sec-title">⚠️ 반납하지 않은 이용자 (최근 30일)</div>
+          <div style="font-size:11px;color:var(--txt2);margin-bottom:8px;">이용시간이 지나 자동 종료되면 미반납으로 쌓입니다. 3번이 되면 키오스크 등록이 막히고, 이야기를 나눈 뒤 [확인 처리]하면 다시 이용할 수 있습니다.</div>
+          <div class="fac-rows" id="adm-missed"></div>
+        </div>
       </div>
 
       <!-- 시설 점검 -->
@@ -852,7 +857,7 @@ function renderAdminQueue(){
   const d=document.getElementById('admin-queue'),q=state.pcQueue||[];
   if(!q.length){d.innerHTML='<div style="font-size:12px;color:var(--txt2);padding:5px 0;">대기 없음</div>';return;}
   d.innerHTML='';
-  q.forEach((x,i)=>{const el=document.createElement('div');el.className='qi';el.innerHTML=`<div class="qrank">${i+1}</div><div style="flex:1"><div class="qname">${x.name}</div><div class="qmeta">${x.phone} · ${x.time}</div></div><button class="btn-sm bs-r" onclick="removePCQueue(${x.id})">취소</button>`;d.appendChild(el);});
+  q.forEach((x,i)=>{const el=document.createElement('div');el.className='qi';el.innerHTML=`<div class="qrank">${i+1}</div><div style="flex:1"><div class="qname">${x.name}</div><div class="qmeta">${x.phone} · ${x.time}${callTag(x)}</div></div><button class="btn-sm bs-r" onclick="removePCQueue(${x.id})">취소</button>`;d.appendChild(el);});
 }
 async function removePCQueue(id){
   if(!confirm('대기를 취소하시겠습니까?'))return;
@@ -876,11 +881,30 @@ function beep(){
 function renderKaraokeAlerts(){
   const list=(state.karaokeRequests||[]).filter(r=>r.status==='pending');
   if(list.length)beep(); // 처리할 때까지 5초마다 울린다
-  const sig=list.map(r=>r.id).join();
+  // 노래방은 시간이 지나도 자동으로 끝내지 않으므로, 마이크를 확인하고 직접 끝내도록 띄운다
+  const over=state.records.filter(r=>r.active&&r.facility==='코인노래방'&&r.endMs&&r.endMs<=Date.now());
+  const sig=list.map(r=>r.id).join()+'|'+over.map(r=>r.id).join();
   if(sig===krAlertSig)return;krAlertSig=sig;
   document.getElementById('kr-alerts').innerHTML=list.map(r=>`
     <div class="kr-alert"><div class="kr-alert-txt">🎤 ${r.booth} 이용 신청 — ${r.name} ${r.headcount}명<small>${r.gender} · ${r.grade} · ${r.phone} · ${r.time} 신청 (10분 안에 처리하지 않으면 자동 취소)</small></div>
-    <button class="btn-sm bs-gray" onclick="decideKaraoke(${r.id},false,this)">거절</button><button class="btn-sm bs-g" onclick="decideKaraoke(${r.id},true,this)">승인</button></div>`).join('');
+    <button class="btn-sm bs-gray" onclick="decideKaraoke(${r.id},false,this)">거절</button><button class="btn-sm bs-g" onclick="decideKaraoke(${r.id},true,this)">승인</button></div>`).join('')
+    +over.map(r=>`<div class="kr-alert" style="background:#b45309"><div class="kr-alert-txt">⏰ 코인노래방 ${r.booth} 이용시간이 끝났습니다 — ${r.name}<small>${r.game} · ${r.phone} · 마이크와 커버를 확인한 뒤 이용종료를 눌러 주세요 (반납하지 않았으면 미반납으로 기록)</small></div>
+    <button class="btn-sm bs-gray" onclick="endOverKaraoke('${r.booth}',this)">이용종료</button></div>`).join('');
+}
+async function endOverKaraoke(booth,btn){
+  if(!confirm(booth+' 마이크와 커버를 확인하셨나요? 이용을 종료합니다'))return;
+  btn.disabled=true;await api('/api/end',{facility:'코인노래방',booth});toast(booth+' 종료');krAlertSig='';fetchState();
+}
+// 남은 이용시간 / 대기 호출 표시
+function leftTag(r){
+  if(!r||!r.endMs)return '';
+  const m=Math.ceil((r.endMs-Date.now())/60000);
+  return m>0?` · ${m}분 남음`:' · ⏰ 시간 끝남';
+}
+function callTag(x){
+  if(!x.calledUntil)return '';
+  const m=Math.max(0,Math.ceil((x.calledUntil-Date.now())/60000));
+  return ` · <b style="color:#d97706">🔔 호출 중 (${m}분 안에 안 오면 자동 취소)</b>`;
 }
 async function decideKaraoke(id,approve,btn){
   if(!approve&&!confirm('이 신청을 거절하시겠습니까?'))return;
@@ -890,6 +914,18 @@ async function decideKaraoke(id,approve,btn){
     toast(d.ok?(approve?'✅ 승인 완료! 키오스크에서 동의하면 마이크 안내가 나옵니다':'거절했습니다'):'오류: '+(d.error||'알 수 없음'));
   }catch(e){toast('서버 연결 오류');}
   krAlertSig='';fetchState();
+}
+
+// ===================== 미반납 =====================
+async function loadMissed(){
+  const box=document.getElementById('adm-missed');
+  let d;try{d=await(await adminFetch('/api/missed')).json();}catch(e){box.textContent='불러오지 못했습니다';return;}
+  if(!d.people||!d.people.length){box.innerHTML='<div style="font-size:12px;color:var(--txt2);">없습니다</div>';return;}
+  box.innerHTML=d.people.map(p=>`<div class="fr"><span class="fr-label">${p.name}</span><span class="fr-status ${p.count>=d.limit?'busy':''}">${p.count}번${p.count>=d.limit?' · 🚫 등록 막힘':''} · ${p.phone} · 마지막 ${p.last} ${p.lastFacility}</span><span style="flex:1"></span><button class="btn-sm bs-g" data-phone="${p.phone}" onclick="clearMissed(this.dataset.phone,this)">확인 처리</button></div>`).join('');
+}
+async function clearMissed(phone,btn){
+  if(!confirm(phone+' 이용자의 미반납 기록을 확인 처리할까요? 횟수가 0으로 돌아갑니다'))return;
+  btn.disabled=true;const d=await api('/api/missed/clear',{phone});toast(d.ok?'확인 처리했습니다':'오류: '+(d.error||''));loadMissed();
 }
 
 // ===================== 선생님 휴대폰 =====================
@@ -929,7 +965,7 @@ function renderKaraokeAdmin(){
     if(insp){
       statusHtml+=`<span class="fr-status" style="color:#b45309;">🔧 점검중</span>`;
     } else if(used){
-      statusHtml+=`<span class="fr-status busy">● 이용중 (${used.name}${used.headcount>1?' '+used.headcount+'명':''})</span>`;
+      statusHtml+=`<span class="fr-status busy">● 이용중 (${used.name}${used.headcount>1?' '+used.headcount+'명':''})${leftTag(used)}</span>`;
     } else if(asked){
       statusHtml+=`<span class="fr-status" style="color:var(--pur);">⏳ 승인 대기</span>`;
     } else {
@@ -956,7 +992,7 @@ function renderKaraokeQueue(){
   d.innerHTML='';
   q.forEach((x,i)=>{
     const el=document.createElement('div');el.className='qi';
-    el.innerHTML=`<div class="qrank">${i+1}</div><div style="flex:1"><div class="qname">${x.name}${x.headcount>1?' ('+x.headcount+'명)':''}</div><div class="qmeta">${x.gender||''} ${x.grade||''} · ${x.phone} · ${x.time}</div></div><button class="btn-sm bs-r" onclick="removeKaraokeQueue(${x.id})">취소</button>`;
+    el.innerHTML=`<div class="qrank">${i+1}</div><div style="flex:1"><div class="qname">${x.name}${x.headcount>1?' ('+x.headcount+'명)':''}</div><div class="qmeta">${x.gender||''} ${x.grade||''} · ${x.phone} · ${x.time}${callTag(x)}</div></div><button class="btn-sm bs-r" onclick="removeKaraokeQueue(${x.id})">취소</button>`;
     d.appendChild(el);
   });
 }
@@ -992,7 +1028,7 @@ function renderPoolAdmin(){
   if(insp){
     statusHtml+=`<span class="fr-status" style="color:#b45309;">🔧 점검중</span>`;
   } else if(used){
-    statusHtml+=`<span class="fr-status busy">● 이용중 (${used.name}${used.headcount>1?' '+used.headcount+'명':''})</span>`;
+    statusHtml+=`<span class="fr-status busy">● 이용중 (${used.name}${used.headcount>1?' '+used.headcount+'명':''})${leftTag(used)}</span>`;
   } else {
     statusHtml+=`<span class="fr-status ok">✓ 비어있음</span>`;
   }
@@ -1015,7 +1051,7 @@ function renderPoolQueue(){
   d.innerHTML='';
   q.forEach((x,i)=>{
     const el=document.createElement('div');el.className='qi';
-    el.innerHTML=`<div class="qrank">${i+1}</div><div style="flex:1"><div class="qname">${x.name}${x.headcount>1?' ('+x.headcount+'명)':''}</div><div class="qmeta">${x.gender||''} ${x.grade||''} · ${x.phone} · ${x.time}</div></div><button class="btn-sm bs-r" onclick="removePoolQueue(${x.id})">취소</button>`;
+    el.innerHTML=`<div class="qrank">${i+1}</div><div style="flex:1"><div class="qname">${x.name}${x.headcount>1?' ('+x.headcount+'명)':''}</div><div class="qmeta">${x.gender||''} ${x.grade||''} · ${x.phone} · ${x.time}${callTag(x)}</div></div><button class="btn-sm bs-r" onclick="removePoolQueue(${x.id})">취소</button>`;
     d.appendChild(el);
   });
 }
@@ -1037,7 +1073,7 @@ function renderFacSection(elId,facName,booths){
     const used=state.records.find(r=>r.facility===facName&&r.booth===b&&r.active);
     const row=document.createElement('div');row.className='fr';
     const gameTag=used&&used.game&&used.game!=='-'?` · 🎮 ${used.game}`:'';
-    row.innerHTML=`<span class="fr-label">${b}</span><span class="fr-status ${used?'busy':'ok'}">${used?'● 이용중 ('+used.name+')'+gameTag:'✓ 비어있음'}</span><span style="flex:1"></span>`;
+    row.innerHTML=`<span class="fr-label">${b}</span><span class="fr-status ${used?'busy':'ok'}">${used?'● 이용중 ('+used.name+')'+gameTag+leftTag(used):'✓ 비어있음'}</span><span style="flex:1"></span>`;
     if(used){const btn=document.createElement('button');btn.className='btn-sm bs-r';btn.textContent='종료';btn.onclick=async()=>{await api('/api/end',{facility:facName,booth:b});toast(b+' 종료');};row.appendChild(btn);}
     el.appendChild(row);
   });
@@ -1053,7 +1089,7 @@ function renderOthers(){
     // 팀별 종료
     active.forEach(r=>{
       const tr=document.createElement('div');tr.className='fr';
-      tr.innerHTML=`<span class="fr-status busy">● ${r.name}${r.headcount>1?' '+r.headcount+'명':''}${r.game&&r.game!=='-'?' · 🎲 '+r.game:''}</span><span style="flex:1"></span>`;
+      tr.innerHTML=`<span class="fr-status busy">● ${r.name}${r.headcount>1?' '+r.headcount+'명':''}${r.game&&r.game!=='-'?' · 🎲 '+r.game:''}${leftTag(r)}</span><span style="flex:1"></span>`;
       const b=document.createElement('button');b.className='btn-sm bs-r';b.textContent='종료';
       b.onclick=async()=>{const d=await api('/api/end',{id:r.id});toast(d.ok?r.name+' 종료':'오류: '+(d.error||''));fetchState();};
       tr.appendChild(b);el.appendChild(tr);
@@ -1456,6 +1492,7 @@ function goPage(id,btn){
   if(id==='records'){populateDateFilter().then(()=>renderRecTable());}
   if(id==='stats'){loadStats();}
   if(id==='karaoke'){loadDevices();}
+  if(id==='facility'){loadMissed();}
 }
 
 // ===================== 통계 =====================
